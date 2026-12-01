@@ -27,6 +27,7 @@ function driveError(status,body){
  const reason=body?.error?.errors?.[0]?.reason||body?.error?.status||'',message=body?.error?.message||'';
  if(status===401)return Object.assign(new Error('Google Drive 授權已過期，請再按一次。'),{code:'drive/unauthorized'});
  if(reason==='accessNotConfigured'||/has not been used|is disabled/i.test(message))return Object.assign(new Error('Firebase 專案還沒啟用 Google Drive API，請到 Google Cloud Console 啟用後再試。'),{code:'drive/api-disabled'});
+ if(reason==='insufficientPermissions'||reason==='ACCESS_TOKEN_SCOPE_INSUFFICIENT'||/insufficient.*scope/i.test(message))return Object.assign(new Error('授權時沒有勾選「查看 Google Drive 檔案」。請再按一次，在 Google 畫面勾選後繼續。'),{code:'drive/unauthorized'});
  if(status===404)return Object.assign(new Error('找不到這個資料夾，或這個 Google 帳號沒有權限。請確認資料夾連結。'),{code:'drive/not-found'});
  if(status===403)return Object.assign(new Error('Google Drive 拒絕讀取（'+(reason||status)+'）。請確認授權時有允許讀取 Drive。'),{code:'drive/forbidden'});
  return Object.assign(new Error('Google Drive 讀取失敗（'+(reason||status)+'）。'),{code:'drive/failed'});

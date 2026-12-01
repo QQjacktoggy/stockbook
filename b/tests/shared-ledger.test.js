@@ -591,6 +591,30 @@ test('Drive import: lists the folder, downloads CSV or exports a Google Sheet, B
  assert.equal((await c.driveFiles('FOLDER1234567'))[0].name,'Bearer t2','an expired token triggers one new Google sign-in');assert.equal(popups,2);
  assert.equal((await c.driveFiles('FOLDER1234567'))[0].name,'Bearer t2','a valid token is reused');assert.equal(popups,2);
 });
+test('Drive authorization falls back to a full-page redirect when the phone closes the popup',async()=>{
+ const store=new Map(),prev=globalThis.sessionStorage;
+ globalThis.sessionStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+ try{
+  const Provider=class{addScope(){}setCustomParameters(){}static credentialFromResult(r){return r.token?{accessToken:r.token}:null;}};
+  const fetcher=async(url,init)=>({ok:true,json:async()=>({files:[{id:'x',name:init.headers.Authorization}]})});
+  const first=mockSdk(new Map([[head,{state:fixture(),ownerUid:who.uid,ownerEmail:who.email,updatedAt:'x'}]]));let redirects=0;
+  first.sdk[1].GoogleAuthProvider=Provider;
+  first.sdk[1].reauthenticateWithPopup=async()=>{throw Object.assign(new Error('closed'),{code:'auth/popup-closed-by-user'});};
+  first.sdk[1].reauthenticateWithRedirect=async()=>{redirects++;};
+  const c=await createLedgerClient({}, {sdk:first.sdk,fetcher});await c.reload();
+  await assert.rejects(c.driveFiles('FOLDER1234567'),{code:'drive/popup-failed'});
+  await c.driveAuthorizeRedirect();assert.equal(redirects,1);assert.equal(store.size,1,'the tab remembers it went to Google for Drive');
+  // Back from Google: the token is taken from the redirect result, and no popup is needed.
+  const second=mockSdk(new Map([[head,{state:fixture(),ownerUid:who.uid,ownerEmail:who.email,updatedAt:'x'}]]));let popups=0,native=0;
+  second.sdk[1].GoogleAuthProvider=Provider;
+  second.sdk[1].reauthenticateWithPopup=async()=>{popups++;throw new Error('no popup expected');};
+  second.sdk[1].getRedirectResult=async(auth)=>({user:auth.currentUser,token:'r1',operationType:'reauthenticate'});
+  const d=await createLedgerClient({}, {sdk:second.sdk,fetcher});
+  assert.deepEqual(d.takeDriveRedirect(),{ok:true});assert.equal(d.takeDriveRedirect(),null);assert.equal(store.size,0);
+  await d.reload();
+  assert.equal((await d.driveFiles('FOLDER1234567'))[0].name,'Bearer r1');assert.equal(popups,0);
+ }finally{globalThis.sessionStorage=prev;}
+});
 test('Flags a broker fill imported twice, shows the ledger amount, and removes only the later copy',()=>{
  const raw=fixture(),ex=(id,batch,at,extra={})=>({id,userId:'review-user',portfolioId:pid,brokerId:'broker-yuanta',brokerAccountId:'review-a',securityId:'sec-0050',importBatchId:batch,tradeDate:'2026-09-29',settlementDate:'2026-09-29',side:'BUY',shares:300,price:100,grossAmount:30000,fee:12,tax:0,netAmount:-30012,orderNo:'A2817',createdAt:at,...extra});
  raw.importBatches=[...(raw.importBatches||[]),{id:'b1',portfolioId:pid,brokerAccountId:'review-a',sourceType:'BROKER_CSV',createdAt:'2026-09-29T08:00:00Z'},{id:'b2',portfolioId:pid,brokerAccountId:'review-a',sourceType:'BROKER_CSV',createdAt:'2026-10-02T08:00:00Z'}];

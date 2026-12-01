@@ -432,12 +432,14 @@ function driveSetupSheet(){const d=state.driveImport;sheet('Drive 資料夾與�
 async function submitDriveSetup(f){if(!f.reportValidity())return;const box=f.querySelector('#form-error'),folderId=parseFolderId(f.elements.folder.value);box.innerHTML='';
  if(!folderId){box.innerHTML='<div class="error">看不懂這個連結。請在 Drive 打開資料夾，複製網址列的連結貼上。</div>';return;}
  const keywords=Object.fromEntries(Array.from(f.querySelectorAll('[name^="kw:"]')).map(x=>[x.name.slice(3),x.value.trim()]));
- let name='';try{name=await client.driveFolderName(folderId);}catch(e){if(f.isConnected){box.innerHTML='<div class="error">'+esc(errorText(e))+'</div>';}return;}
+ let name='';try{name=await client.driveFolderName(folderId);}catch(e){if(f.isConnected){box.innerHTML='<div class="error">'+esc(errorText(e))+'</div>'+(e?.code==='drive/popup-failed'?'<button class="secondary wide" type="button" data-drive-redirect>改用整頁跳轉授權</button>':'');}return;}
  if(!f.isConnected)return;
  submitForm(f,{kind:'saveDriveImport',fields:{folderId,folderName:name,keywords}},()=>{toast('已設定 Drive 資料夾：'+(name||folderId));importSheet();});}
 async function driveFind(b){b.disabled=true;b.textContent='正在讀取 Drive…';
  try{const files=await client.driveFiles(state.driveImport.folderId),rows=latestByAccount(files,driveAccounts());driveFound=rows;driveFoundSheet(files.length);}
+ catch(e){if(e?.code==='drive/popup-failed')return drivePopupFailed();throw e;}
  finally{if(b.isConnected){b.disabled=false;b.textContent='找最新的 CSV';}}}
+function drivePopupFailed(){sheet('Google Drive 授權','<p class="notice">Google 授權視窗沒有完成。手機的 Chrome 常會把彈出視窗擋住或關掉。</p><p class="hint">改用整頁跳轉：畫面會先轉到 Google，允許 B 版「查看 Google Drive 檔案」後會回到 B。回來後再按一次「找最新的 CSV」。</p><div class="sheet-actions"><button class="secondary" data-drive-find>再試彈出視窗</button><button class="primary" data-drive-redirect>改用整頁跳轉</button></div>');}
 function driveFoundSheet(total){const rows=driveFound||[],ready=rows.filter(r=>r.file);
  sheet('Drive 上最新的 CSV','<p class="hint">資料夾「'+esc(state.driveImport.folderName||state.driveImport.folderId)+'」共 '+total+' 個 CSV。每個帳戶取檔名含關鍵字、最新修改的一個。重複的成交列會自動略過。</p><div>'+rows.map(r=>{const done=r.file&&state.batches.some(x=>x.filename===r.file.name&&x.account===r.account);return '<div class="lot"><span><b>'+esc(accountName(r.account))+' · 「'+esc(r.keyword)+'」</b><small>'+(r.file?esc(r.file.name)+' · '+esc(stamp(r.file.modifiedTime))+(done?' · 已匯入過':''):'找不到檔名含這個關鍵字的 CSV')+'</small></span>'+(r.file?'<button class="link" data-drive-import="'+esc(r.account)+'">匯入</button>':'')+'</div>';}).join('')+'</div>'+(ready.length>1?'<button class="primary wide" style="margin-top:14px" data-drive-import-all>全部匯入（'+ready.length+' 個檔案）</button>':''));}
 async function driveImport(ids,b){const rows=(driveFound||[]).filter(r=>r.file&&ids.includes(r.account));if(!rows.length)return;b.disabled=true;const label=b.textContent;const before=state.reconciliation.filter(l=>!l.settled).length,done=[];
@@ -584,6 +586,7 @@ async function click(b){
  if(b.hasAttribute('data-import'))return importSheet();
  if(b.hasAttribute('data-drive-setup'))return driveSetupSheet();
  if(b.hasAttribute('data-drive-find'))return driveFind(b);
+ if(b.hasAttribute('data-drive-redirect')){b.disabled=true;const label=b.textContent;b.textContent='正在前往 Google…';try{await client.driveAuthorizeRedirect();}finally{if(b.isConnected){b.disabled=false;b.textContent=label;}}return;}
  if(b.dataset.driveImport)return driveImport([b.dataset.driveImport],b);
  if(b.hasAttribute('data-drive-import-all'))return driveImport((driveFound||[]).map(r=>r.account),b);
  if(b.hasAttribute('data-batches'))return batchesSheet();
@@ -652,7 +655,7 @@ createLedgerClient(window.stockLedgerFirebaseConfig,{onSyncChange:syncChanged,on
 const ticket=++authEpoch,keep=!!user&&!error&&!!state&&cachedUid===user.uid;client=api;identity=user;$('#sync-error').hidden=true;
 if(!keep){state=null;cachedUid='';}showCached(keep);loading=!!user;authError=error?errorText(error):'';if(!keep)closeSheet(false);render();
 noLedger=false;lastNamespace='';if(user&&!error){try{const next=await api.reload();if(ticket===authEpoch){setState(next);if(!keep)page='home';authError='';}}catch(e){if(ticket===authEpoch){state=null;authError=errorText(e);noLedger=missingLedger(e);}}finally{if(ticket===authEpoch){showCached(false);loading=false;render();}}}else{loading=false;render();}
-}}).then(api=>{client=api;loading=false;if(!state)render();}).catch(error=>{authError=errorText(error);loading=false;render();});
+}}).then(api=>{client=api;loading=false;if(!state)render();const d=api.takeDriveRedirect?.();if(d)toast(d.ok?'已取得 Google Drive 授權。請再開「匯入券商紀錄」按「找最新的 CSV」。':errorText(d.error),8000);}).catch(error=>{authError=errorText(error);loading=false;render();});
 
 
 })();
