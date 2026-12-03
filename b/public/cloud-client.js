@@ -1,4 +1,4 @@
-import { projectLedger, buildOperation, estimateCosts, sellOptions, borrowOptions, dayTradeOptions, exchangePreview, starterLedger, reportView, reportPdf, reportXls, missingBenchmarks, contentCount } from './model.js';
+import { projectLedger, buildOperation, estimateCosts, sellOptions, borrowOptions, dayTradeOptions, dayTradeBorrowOptions, exchangePreview, starterLedger, reportView, reportPdf, reportXls, missingBenchmarks, contentCount } from './model.js';
 import { mobileBackupEnvelope, mobileParseBackup } from './legacy-engine.js';
 import { DRIVE_SCOPE, listCsvFiles, downloadCsv, folderName } from './drive-import.js';
 import {createNativeAuth,nativeAuthError} from './native-auth.js';
@@ -247,6 +247,7 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
   sellOptions(fields){if(!raw||!model)return [];return sellOptions(raw,identity(),model.portfolioId,fields);},
   borrowOptions(fields){if(!raw||!model)return [];return borrowOptions(raw,identity(),model.portfolioId,fields);},
   dayTradeOptions(fields){if(!raw||!model)return [];return dayTradeOptions(raw,identity(),model.portfolioId,fields);},
+  dayTradeBorrowOptions(id){if(!raw||!model)return null;return dayTradeBorrowOptions(raw,identity(),model.portfolioId,id);},
   exchangePreview(fields){if(!raw||!model)throw new Error('請先載入帳本。');return exchangePreview(raw,identity(),model.portfolioId,fields);},
   report(account=model?.account||'all'){const who=loaded();return reportView(raw,who,model.portfolioId,account);},
   reportPdf(account=model?.account||'all'){const who=loaded();return reportPdf(raw,who,model.portfolioId,account);},

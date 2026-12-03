@@ -711,29 +711,33 @@ function recomputeLotsMatchesAndRebuy() {
     (tx.transactionType === "BUY" ? group.buys : group.sells).push(tx);
     dayTradeGroups.set(dayTradeKey(tx), group);
   }
-  // A sell with ticked day-trade buys (dayTradeBuyIds) offsets only those, in tick order, and goes first; the rest of its shares
-  // go to normal matching. Sells without ticks offset the remaining day-trade buys in time order.
+  // Ticks decide first: a sell with ticked day-trade buys (dayTradeBuyIds) offsets only those, in tick order; then a buy with ticked
+  // day-trade sells (dayTradeSellIds) offsets those, in tick order. A trade with ticks of its own offsets nothing else, so its rest
+  // goes to normal matching (sell) or stays as inventory (buy). Trades without ticks offset each other in time order.
   for (const group of dayTradeGroups.values()) {
-    const buys = group.buys.sort(sortDayTradeOrder);
-    const lotOf = new Map(buys.map((buy) => [buy.id, lotBySource.get(buy.id)]).filter(([, lot]) => lot));
-    const timeOrder = [...lotOf.values()];
-    const picked = (sell) => parseLinkedBuyIds(sell.dayTradeBuyIds).map((id) => lotOf.get(id)).filter(Boolean);
+    const buys = group.buys.sort(sortDayTradeOrder).filter((buy) => lotBySource.get(buy.id));
     const sells = group.sells.sort(sortDayTradeOrder);
-    for (const sell of [...sells.filter((x) => picked(x).length), ...sells.filter((x) => !picked(x).length)]) {
-      const sellAmounts = effectiveTransactionAmounts(sell);
-      let need = toNumber(sell.shares);
-      const own = picked(sell);
-      for (const lot of own.length ? [...new Set(own)] : timeOrder) {
-        if (need <= 0) break;
-        const take = Math.min(need, lot.remainingShares);
-        if (take <= 0) continue;
-        pushMatch(sell, sellAmounts, lot, take, true);
-        need -= take;
-      }
-      const offset = toNumber(sell.shares) - need;
-      dayTradeOffset.set(sell.id, offset);
+    const lotOf = new Map(buys.map((buy) => [buy.id, lotBySource.get(buy.id)]));
+    const sellOf = new Map(sells.map((sell) => [sell.id, sell]));
+    const need = new Map(sells.map((sell) => [sell.id, toNumber(sell.shares)]));
+    const amounts = new Map(sells.map((sell) => [sell.id, effectiveTransactionAmounts(sell)]));
+    const offset = (sell, lot) => {
+      const take = Math.min(need.get(sell.id), lot.remainingShares);
+      if (take <= 0) return;
+      pushMatch(sell, amounts.get(sell.id), lot, take, true);
+      need.set(sell.id, need.get(sell.id) - take);
+    };
+    const sellPicks = (sell) => [...new Set(parseLinkedBuyIds(sell.dayTradeBuyIds))].filter((id) => lotOf.has(id));
+    const buyPicks = (buy) => [...new Set(parseLinkedBuyIds(buy.dayTradeSellIds))].filter((id) => sellOf.has(id));
+    for (const sell of sells) for (const id of sellPicks(sell)) offset(sell, lotOf.get(id));
+    for (const buy of buys) for (const id of buyPicks(buy)) if (!sellPicks(sellOf.get(id)).length) offset(sellOf.get(id), lotOf.get(buy.id));
+    const freeBuys = buys.filter((buy) => !buyPicks(buy).length).map((buy) => lotOf.get(buy.id));
+    for (const sell of sells.filter((x) => !sellPicks(x).length)) for (const lot of freeBuys) offset(sell, lot);
+    for (const sell of sells) {
+      const rest = need.get(sell.id);
+      dayTradeOffset.set(sell.id, toNumber(sell.shares) - rest);
       const manual = toNumber(sell.manualMatchedShares);
-      sellRemainingSharesMap.set(sell.id, manual > 0 ? Math.min(manual, need) : need);
+      sellRemainingSharesMap.set(sell.id, manual > 0 ? Math.min(manual, rest) : rest);
     }
   }
 
