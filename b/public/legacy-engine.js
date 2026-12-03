@@ -355,6 +355,16 @@ function isBorrowSellTransaction(tx = {}) {
   return tx.transactionType === "SELL" && tx.borrowRebuyType === SELL_TYPE_BORROW;
 }
 
+// B's 當沖: a buy or sell marked dayTrade offsets other day-trade trades of the same account, stock and day before normal matching.
+function isDayTradeTransaction(tx = {}) {
+  return tx.dayTrade === true && ["BUY", "SELL"].includes(tx.transactionType) && !tx.borrowRebuyType && !String(tx.rebuySellTransactionIds || "").trim();
+}
+
+// Trade time first; trades without a time (or the same time) go in the order they were recorded.
+function sortDayTradeOrder(a, b) {
+  return String(a.tradeTime || "").localeCompare(String(b.tradeTime || "")) || String(a.createdAt || "").localeCompare(String(b.createdAt || "")) || state.appTransactions.indexOf(a) - state.appTransactions.indexOf(b);
+}
+
 function isRegularRebuySellTransaction(tx = {}) {
   return tx.transactionType === "SELL" && !isBorrowSellTransaction(tx);
 }
@@ -654,6 +664,75 @@ function recomputeLotsMatchesAndRebuy() {
     sellTxMap.set(sell.id, sell);
   }
 
+  const pushMatch = (sell, sellAmounts, lot, matchedShares, dayTrade = false) => {
+    const allocatedBuyGross = roundMoney((lot.costBasisGross || lot.buyPrice * lot.originalShares) * (matchedShares / Math.max(lot.originalShares, 1)));
+    const allocatedSellGross = roundMoney((sellAmounts.grossAmount || sell.price * sell.shares) * (matchedShares / Math.max(sell.shares, 1)));
+    const allocatedBuyFee = roundMoney((lot.allocatedBuyFee || 0) * (matchedShares / Math.max(lot.originalShares, 1)));
+    const allocatedSellFee = roundMoney((sellAmounts.fee || 0) * (matchedShares / Math.max(sell.shares, 1)));
+    const allocatedSellTax = roundMoney((sellAmounts.tax || 0) * (matchedShares / Math.max(sell.shares, 1)));
+    const grossProfit = roundMoney(allocatedSellGross - allocatedBuyGross);
+    const netProfit = roundMoney(allocatedSellGross - allocatedSellFee - allocatedSellTax - allocatedBuyGross - allocatedBuyFee);
+    matches.push({
+      id: makeId("match"),
+      userId: sell.userId,
+      portfolioId: sell.portfolioId,
+      brokerId: sell.brokerId,
+      brokerAccountId: sell.brokerAccountId,
+      sellTransactionId: sell.id,
+      buyLotId: lot.id,
+      matchedShares,
+      buyPrice: lot.buyPrice,
+      sellPrice: sell.price,
+      buyDate: lot.buyDate,
+      sellDate: sell.tradeDate,
+      grossProfit,
+      allocatedBuyGross,
+      allocatedSellGross,
+      allocatedBuyFee,
+      allocatedSellFee,
+      allocatedSellTax,
+      netProfit,
+      ...(dayTrade ? { dayTrade: true } : {}),
+      createdAt: nowIso(),
+      updatedAt: nowIso()
+    });
+    lot.remainingShares -= matchedShares;
+  };
+
+  // Phase 1 (B): 當沖. Day-trade buys and sells of the same account, stock and day offset each other first, in trade time order
+  // (no time: the order they were recorded). Only what is left goes on: a day-trade buy's rest stays in its lot as normal inventory,
+  // a day-trade sell's rest matches inventory below and becomes a 買回計畫 like a normal sell.
+  const dayTradeOffset = new Map();
+  const dayTradeGroups = new Map();
+  const dayTradeKey = (tx) => [tx.portfolioId, tx.brokerAccountId, tx.securityId, tx.tradeDate].join("|");
+  for (const tx of state.appTransactions) {
+    if (!isDayTradeTransaction(tx)) continue;
+    const group = dayTradeGroups.get(dayTradeKey(tx)) || { buys: [], sells: [] };
+    (tx.transactionType === "BUY" ? group.buys : group.sells).push(tx);
+    dayTradeGroups.set(dayTradeKey(tx), group);
+  }
+  for (const group of dayTradeGroups.values()) {
+    const buys = group.buys.sort(sortDayTradeOrder).map((buy) => lotBySource.get(buy.id)).filter(Boolean);
+    let index = 0;
+    for (const sell of group.sells.sort(sortDayTradeOrder)) {
+      const sellAmounts = effectiveTransactionAmounts(sell);
+      let need = toNumber(sell.shares);
+      while (need > 0 && index < buys.length) {
+        const lot = buys[index];
+        const take = Math.min(need, lot.remainingShares);
+        if (take > 0) {
+          pushMatch(sell, sellAmounts, lot, take, true);
+          need -= take;
+        }
+        if (lot.remainingShares <= 0) index += 1;
+      }
+      const offset = toNumber(sell.shares) - need;
+      dayTradeOffset.set(sell.id, offset);
+      const manual = toNumber(sell.manualMatchedShares);
+      sellRemainingSharesMap.set(sell.id, manual > 0 ? Math.min(manual, need) : need);
+    }
+  }
+
   // Phase 2: Regular Long matches (先買後賣)
   for (const sell of sellTransactions) {
     const sellAmounts = effectiveTransactionAmounts(sell);
@@ -673,43 +752,36 @@ function recomputeLotsMatchesAndRebuy() {
 
       const matchedShares = Math.min(sharesToMatch, lot.remainingShares);
       if (matchedShares <= 0) continue;
-
-      const allocatedBuyGross = roundMoney((lot.costBasisGross || lot.buyPrice * lot.originalShares) * (matchedShares / Math.max(lot.originalShares, 1)));
-      const allocatedSellGross = roundMoney((sellAmounts.grossAmount || sell.price * sell.shares) * (matchedShares / Math.max(sell.shares, 1)));
-      const allocatedBuyFee = roundMoney((lot.allocatedBuyFee || 0) * (matchedShares / Math.max(lot.originalShares, 1)));
-      const allocatedSellFee = roundMoney((sellAmounts.fee || 0) * (matchedShares / Math.max(sell.shares, 1)));
-      const allocatedSellTax = roundMoney((sellAmounts.tax || 0) * (matchedShares / Math.max(sell.shares, 1)));
-
-      const grossProfit = roundMoney(allocatedSellGross - allocatedBuyGross);
-      const netProfit = roundMoney(allocatedSellGross - allocatedSellFee - allocatedSellTax - allocatedBuyGross - allocatedBuyFee);
-
-      matches.push({
-        id: makeId("match"),
-        userId: sell.userId,
-        portfolioId: sell.portfolioId,
-        brokerId: sell.brokerId,
-        brokerAccountId: sell.brokerAccountId,
-        sellTransactionId: sell.id,
-        buyLotId: lot.id,
-        matchedShares,
-        buyPrice: lot.buyPrice,
-        sellPrice: sell.price,
-        buyDate: lot.buyDate,
-        sellDate: sell.tradeDate,
-        grossProfit,
-        allocatedBuyGross,
-        allocatedSellGross,
-        allocatedBuyFee,
-        allocatedSellFee,
-        allocatedSellTax,
-        netProfit,
-        createdAt: nowIso(),
-        updatedAt: nowIso()
-      });
-
-      lot.remainingShares -= matchedShares;
+      pushMatch(sell, sellAmounts, lot, matchedShares);
       sharesToMatch -= matchedShares;
       sellRemainingSharesMap.set(sell.id, sharesToMatch);
+    }
+  }
+
+  // Phase 3 (B): a day-trade sell's rest that has no chosen lots (調整配對) takes inventory on its own, highest price first like a
+  // normal sell left unpicked, after every chosen match so it never takes shares another sell or a borrow already holds.
+  const dayTradeRest = sellTransactions.filter((sell) => isDayTradeTransaction(sell) && !(toNumber(sell.manualMatchedShares) > 0) && sellRemainingSharesMap.get(sell.id) > 0);
+  if (dayTradeRest.length) {
+    const previousLots = state.buyLots;
+    state.buyLots = lots;
+    const reserved = borrowSourceReservations();
+    state.buyLots = previousLots;
+    const free = (lot) => lot.remainingShares - Math.min(lot.remainingShares, toNumber(reserved.get(lotPrimarySourceId(lot))));
+    for (const sell of dayTradeRest) {
+      const sellAmounts = effectiveTransactionAmounts(sell);
+      let need = sellRemainingSharesMap.get(sell.id);
+      const candidates = lots
+        .filter((lot) => lot.portfolioId === sell.portfolioId && lot.brokerAccountId === sell.brokerAccountId && lot.securityId === sell.securityId)
+        .filter((lot) => lot.buyDate <= sell.tradeDate && inventoryCostExchangeAllowsTradeDate(lot, sell.tradeDate) && free(lot) > 0)
+        .sort(sortInventoryLotsByPriceDesc);
+      for (const lot of candidates) {
+        if (need <= 0) break;
+        const take = Math.min(need, free(lot));
+        if (take <= 0) continue;
+        pushMatch(sell, sellAmounts, lot, take);
+        need -= take;
+      }
+      sellRemainingSharesMap.set(sell.id, need);
     }
   }
 
@@ -719,8 +791,10 @@ function recomputeLotsMatchesAndRebuy() {
     else lot.status = "OPEN";
   }
 
-  const tasks = sellTransactions.map((sell) => {
+  // A day-trade sell only waits for a buy-back on the shares not offset the same day.
+  const tasks = sellTransactions.filter((sell) => toNumber(sell.shares) - toNumber(dayTradeOffset.get(sell.id)) > 0).map((sell) => {
     const settings = getPortfolioSettings(sell.portfolioId);
+    const rebuyShares = toNumber(sell.shares) - toNumber(dayTradeOffset.get(sell.id));
     const offset = toNumber(settings.defaultRebuyOffset || 0.5);
     return {
       id: makeId("rebuy"),
@@ -732,9 +806,9 @@ function recomputeLotsMatchesAndRebuy() {
       sellTransactionId: sell.id,
       sellDate: sell.tradeDate,
       sellPrice: sell.price,
-      sellShares: sell.shares,
+      sellShares: rebuyShares,
       targetRebuyPrice: roundMoney(sell.price - offset),
-      remainingRebuyShares: sell.shares,
+      remainingRebuyShares: rebuyShares,
       status: "OPEN",
       ruleOffset: offset,
       priority: 0,

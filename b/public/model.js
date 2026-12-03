@@ -28,12 +28,12 @@ export function projectLedger(raw,identity,portfolioId='',account='all'){
  const lots=mobileInventory(data).filter(l=>l.portfolioId===pid&&num(l.remainingShares)>0).map(l=>({id:l.id,source:l.sourceTransactionId||l.buyTransactionId,code:l.securityId,qty:num(l.remainingShares),cost:num(l.buyPrice),basis:mobileBasis(data,l),date:l.buyDate,account:l.brokerAccountId,borrowed:num(l.borrowedShares),buyTx:l.buyTransactionId,original:num(l.originalShares),exchangeable:mobileExchangeEligible(l),adjusted:num(l.manualCostAdjustment),quoteTime:stocks[l.securityId]?.quoteTime||''}));
  const cashKinds={DEPOSIT:'deposit',WITHDRAW:'withdraw',DIVIDEND:'dividend',INTEREST:'interest'};
  const isReferenced=referenceIndex(raw,true);
- const trades=scoped(data,pid,'appTransactions').filter(t=>t.userId===user.id&&(['BUY','SELL'].includes(t.transactionType)||cashKinds[t.transactionType])).map(t=>{const amounts=mobileAmounts(data,t),cashKind=cashKinds[t.transactionType],refd=!cashKind&&isReferenced(t.id);return {id:t.id,type:cashKind||(t.transactionType==='BUY'?'buy':'sell'),cash:!!cashKind,code:t.securityId,qty:num(t.shares),price:num(t.price),date:t.tradeDate,time:t.tradeTime||'',account:t.brokerAccountId,fee:num(t.fee),tax:num(t.tax),net:amounts.netAmount,note:t.note||'',calibration:!!t.cashCalibration,recorded:t.createdAt||'',borrow:t.borrowRebuyType||'',cycle:t.rebuyCycleId||'',borrowSources:t.sourceInventoryLotId||'',manual:num(t.manualMatchedShares),rebuyIds:t.rebuySellTransactionIds||'',linked:!cashKind&&(!!t.rebuySellTransactionIds||refd),refd,category:t.strategyCategory||'LONG_TERM',sources:t.linkedBuyTransactionId||'',aligned:amounts.isBrokerAligned,canEdit:true};});
+ const trades=scoped(data,pid,'appTransactions').filter(t=>t.userId===user.id&&(['BUY','SELL'].includes(t.transactionType)||cashKinds[t.transactionType])).map(t=>{const amounts=mobileAmounts(data,t),cashKind=cashKinds[t.transactionType],refd=!cashKind&&isReferenced(t.id);return {id:t.id,type:cashKind||(t.transactionType==='BUY'?'buy':'sell'),cash:!!cashKind,code:t.securityId,qty:num(t.shares),price:num(t.price),date:t.tradeDate,time:t.tradeTime||'',account:t.brokerAccountId,fee:num(t.fee),tax:num(t.tax),net:amounts.netAmount,note:t.note||'',calibration:!!t.cashCalibration,recorded:t.createdAt||'',borrow:t.borrowRebuyType||'',dayTrade:t.dayTrade===true&&!t.borrowRebuyType,dayOffset:t.dayTrade===true&&t.transactionType==='SELL'?dayTradeOffset(data,t.id):0,cycle:t.rebuyCycleId||'',borrowSources:t.sourceInventoryLotId||'',manual:num(t.manualMatchedShares),rebuyIds:t.rebuySellTransactionIds||'',linked:!cashKind&&(!!t.rebuySellTransactionIds||refd),refd,category:t.strategyCategory||'LONG_TERM',sources:t.linkedBuyTransactionId||'',aligned:amounts.isBrokerAligned,canEdit:true};});
  const rebuy=scoped(data,pid,'rebuyTasks').filter(t=>['OPEN','PARTIAL_FILLED'].includes(t.status)&&num(t.remainingRebuyShares)>0).map(t=>({id:t.sellTransactionId,code:t.securityId,account:t.brokerAccountId,date:t.sellDate,price:t.sellPrice,target:t.targetRebuyPrice,qty:t.remainingRebuyShares,sold:num(t.sellShares)}));
  const txById=new Map(data.appTransactions.map(t=>[t.id,t])),lotById=new Map(data.buyLots.map(l=>[l.id,l]));
  const lentNow=mobileBorrowAllocations(data).lent;
  const cycles=(data.borrowRebuyCycles||[]).map(c=>{const s=txById.get(c.sellTradeId);return s&&s.portfolioId===pid?{id:c.id,code:s.securityId,account:s.brokerAccountId,date:c.sellDate,price:num(c.sellPrice),qty:num(c.sellQty),remaining:num(c.remainingRebuyQty),filled:num(c.totalRebuyQty),avg:num(c.avgRebuyPrice),profit:num(c.netProfit),status:c.status,sources:c.sourceInventoryLotId||'',lent:(lentNow.get(c.sellTradeId)||[]).filter(x=>x.shares>0),created:s.createdAt||'',fills:(c.rebuyMatches||[]).map(m=>({id:m.rebuyTradeId,date:m.rebuyDate,price:num(m.rebuyPrice),qty:num(m.rebuyQty),profit:num(m.netProfit)}))}:null;}).filter(Boolean);
- const matches={};for(const m of data.sellMatches.filter(m=>m.portfolioId===pid)){const lot=lotById.get(m.buyLotId);(matches[m.sellTransactionId]=matches[m.sellTransactionId]||[]).push({buy:lot?.sourceTransactionId||lot?.buyTransactionId||'',date:m.buyDate,price:num(m.buyPrice),qty:num(m.matchedShares),profit:num(m.netProfit)});}
+ const matches={};for(const m of data.sellMatches.filter(m=>m.portfolioId===pid)){const lot=lotById.get(m.buyLotId);(matches[m.sellTransactionId]=matches[m.sellTransactionId]||[]).push({buy:lot?.sourceTransactionId||lot?.buyTransactionId||'',dayTrade:!!m.dayTrade,date:m.buyDate,price:num(m.buyPrice),qty:num(m.matchedShares),profit:num(m.netProfit)});}
  const adjusted=new Map(mobileInventory(data).map(l=>[l.buyTransactionId,l]));
  const exchanges=scoped(data,pid,'inventoryCostExchanges').map(x=>({id:x.id,code:x.securityId,account:x.brokerAccountId,date:x.exchangeDate,source:x.sourceBuyTransactionId,shares:num(x.sourceShares),originalPrice:num(x.sourceOriginalPrice),externalPrice:num(x.externalPrice),finalPrice:num(x.sourceFinalPrice),redistributed:num(x.redistributedAmount),label:x.externalAccountLabel||'',targets:(x.targetAdjustments||[]).map(t=>({id:t.buyTransactionId,shares:num(t.shares),before:num(t.beforePrice),after:num(t.afterPrice)})),deletable:(x.lotAdjustments||[]).every(a=>mobileExchangeEligible(adjusted.get(a.buyTransactionId)))}));
  const settings=mobileSettings(data,pid);
@@ -65,8 +65,16 @@ export function estimateCosts(raw,identity,portfolioId,fields){
 export function sellOptions(raw,identity,portfolioId,fields){
  const {data}=evaluate(raw,identity,portfolioId),sec=data.securities.find(s=>s.id===fields.code);
  if(!sec)return [];
- return mobileSellOptions(data,fields.account,sec.symbol,fields.date,fields.id||'');
+ return matchableLots(data,fields.account,sec.symbol,fields.date,fields.id||'');
 }
+// Lots a sell may be matched to. A 當沖 sell's same-day offset is not part of its matching, so those shares stay taken.
+function matchableLots(data,account,symbol,date,sellId){
+ const options=mobileSellOptions(data,account,symbol,date,sellId);
+ const held=new Map(),lotById=new Map(data.buyLots.map(l=>[l.id,l]));
+ for(const m of data.sellMatches)if(sellId&&m.sellTransactionId===sellId&&m.dayTrade){const lot=lotById.get(m.buyLotId),key=lot?.sourceTransactionId||lot?.buyTransactionId;if(key)held.set(key,(held.get(key)||0)+num(m.matchedShares));}
+ return held.size?options.map(o=>({...o,shares:num(o.shares)-(held.get(o.value)||0)})).filter(o=>o.shares>0):options;
+}
+function dayTradeOffset(data,sellId){return data.sellMatches.filter(m=>m.sellTransactionId===sellId&&m.dayTrade).reduce((s,m)=>s+num(m.matchedShares),0);}
 export function borrowOptions(raw,identity,portfolioId,fields){
  const {data}=evaluate(raw,identity,portfolioId),sec=data.securities.find(s=>s.id===fields.code);
  if(!sec)return [];
@@ -423,12 +431,15 @@ export function buildOperation(raw,identity,portfolioId,op){
   // A's "儲存配對": choose which buys a sell is matched to, and optionally match fewer shares.
   const old=next.appTransactions.find(t=>t.id===op.id);
   if(!old||old.portfolioId!==pid||old.userId!==user.id||old.transactionType!=='SELL'||old.borrowRebuyType)throw new Error('只能調整一般賣出的配對。');
-  const sec=data.securities.find(x=>x.id===old.securityId),options=mobileSellOptions(data,old.brokerAccountId,sec?.symbol||'',old.tradeDate,old.id);
+  const sec=data.securities.find(x=>x.id===old.securityId),options=matchableLots(data,old.brokerAccountId,sec?.symbol||'',old.tradeDate,old.id);
+  // A 當沖 sell only matches what the same day did not offset.
+  const limit=num(old.shares)-(old.dayTrade===true?dayTradeOffset(data,old.id):0);
+  if(limit<=0)throw new Error('這筆當沖賣出當天已全部沖掉，不需要配對庫存。');
   const ids=[...new Set(String(op.sources||'').split(/[,\s]+/).filter(Boolean))],chosen=ids.map(id=>options.find(o=>o.value===id));
   if(!ids.length)throw new Error('請至少選一批買進。');
   if(chosen.some(x=>!x))throw new Error('選擇的庫存無效，請重新檢查。');
-  const shares=op.shares===''||op.shares==null?num(old.shares):Number(op.shares),available=chosen.reduce((t,o)=>t+num(o.shares),0);
-  if(!Number.isInteger(shares)||shares<=0||shares>num(old.shares))throw new Error('配對股數要介於 1 到 '+num(old.shares)+' 股。');
+  const shares=op.shares===''||op.shares==null?limit:Number(op.shares),available=chosen.reduce((t,o)=>t+num(o.shares),0);
+  if(!Number.isInteger(shares)||shares<=0||shares>limit)throw new Error('配對股數要介於 1 到 '+limit+' 股。');
   if(shares>available)throw new Error('選定的買進只有 '+available+' 股可配對。');
   before=clone(old);entityId=old.id;
   after={...old,linkedBuyTransactionId:chosen.map(o=>o.value).join(','),manualMatchedShares:shares,updatedAt:now};
@@ -497,8 +508,11 @@ export function buildOperation(raw,identity,portfolioId,op){
    if(!account||!security)throw new Error('請選擇這份帳本的券商帳戶與股票。');
    const placeChanged=old&&(['tradeDate','brokerAccountId','securityId'].some((k,i)=>old[k]!==[f.date,f.account,f.code][i])||num(old.shares)!==qty);
    const borrow=old?String(old.borrowRebuyType||''):type==='SELL'&&f.borrow==='sell'?'BORROW_SELL':type==='BUY'&&f.cycle?'REBUY_FILL':'';
+   // 當沖: offsets same-day day-trade trades first; the rest becomes inventory (buy) or a normal sell (sell). Fixed once saved.
+   const dayTrade=old?old.dayTrade===true&&!borrow:f.dayTrade===true||f.dayTrade==='1';
+   if(dayTrade&&!old&&(borrow||String(f.rebuyIds||'').trim()||String(f.cycle||'').trim()))throw new Error('當沖不能同時是買回或借券交易。');
    const sourceField=borrow==='BORROW_SELL'?'sourceInventoryLotId':'linkedBuyTransactionId';
-   const financialChanged=old&&(placeChanged||num(old.price)!==price||num(old.fee)!==fee||num(old.tax)!==tax||(type==='SELL'&&Object.hasOwn(f,'sources')&&String(f.sources)!==String(old[sourceField]||'')));
+   const financialChanged=old&&(placeChanged||num(old.price)!==price||num(old.fee)!==fee||num(old.tax)!==tax||(type==='SELL'&&!dayTrade&&Object.hasOwn(f,'sources')&&String(f.sources)!==String(old[sourceField]||'')));
    // A lets a cost-exchanged buy change size or price and keeps the old adjustment; B asks for the exchange to be undone first.
    if(type==='BUY'&&old&&(placeChanged||num(old.price)!==price)&&(next.inventoryCostExchanges||[]).some(x=>x.sourceBuyTransactionId===old.id||(x.lotAdjustments||[]).some(a=>a.buyTransactionId===old.id)))throw new Error('這筆買進做過成本交換。請先在庫存頁撤銷成本交換，再修改日期、帳戶、股數或價格。');
    // Borrow sells and borrow buy-backs follow A's quick entry rules (validateBorrowSellSourceLots and the cycle checks).
@@ -532,7 +546,10 @@ export function buildOperation(raw,identity,portfolioId,op){
     }
    }
    let sources=old?.linkedBuyTransactionId||'';
-   if(type==='SELL'&&!borrow&&(!old||financialChanged)){
+   let manual=old?old.manualMatchedShares:undefined;
+   // A 當沖 sell takes no lots now: what the day does not offset is matched at evaluation (or by 調整配對 later), so a changed sell starts over.
+   if(type==='SELL'&&dayTrade){if(!old||financialChanged){sources='';manual=0;}}
+   else if(type==='SELL'&&!borrow&&(!old||financialChanged)){
     const options=mobileSellOptions(data,account.id,security.symbol,f.date,old?.id||'');
     const requested=String(f.sources||'').split(',').filter(Boolean);
     const chosen=Object.hasOwn(f,'sources')?requested.map(id=>options.find(l=>l.value===id)):minimalLots(options,qty);
@@ -543,9 +560,10 @@ export function buildOperation(raw,identity,portfolioId,op){
    }
    if(type==='SELL'&&qty*price<fee+tax)throw new Error('費用不能高於賣出成交金額。');
    // A buy may leave the account's cash negative (bought first, sold or deposited later the same day), as A allows.
-   const category=rebuyList.length?'REBUY':CATEGORIES.includes(f.category)?f.category:(old?.strategyCategory||'LONG_TERM');
+   const category=rebuyList.length?'REBUY':!old&&dayTrade&&!f.category?'TRADING':CATEGORIES.includes(f.category)?f.category:(old?.strategyCategory||'LONG_TERM');
    entityId=old?.id||'tx-b-'+crypto.randomUUID();
    after={...(old||{sourceType:'MANUAL'}),borrowRebuyType:borrow,sourceInventoryLotId:borrow==='BORROW_SELL'?borrowSources:'',rebuyCycleId:borrow==='REBUY_FILL'?cycleId:'',id:entityId,userId:user.id,portfolioId:pid,brokerId:account.brokerId,brokerAccountId:account.id,securityId:security.id,transactionType:type,tradeDate:f.date,tradeTime:f.time||'',price,shares:qty,fee,tax,strategyCategory:category,linkedBuyTransactionId:type==='SELL'?(borrow?'':sources):(old?.linkedBuyTransactionId||''),rebuySellTransactionIds:type==='BUY'?rebuyList.join(','):'',buyIntent:type==='BUY'?(rebuyList.length?'REBUY':(old?.buyIntent||'NEW')):'',note:String(f.note||'').slice(0,4000),createdAt:old?.createdAt||now,updatedAt:now};
+   if(dayTrade){after.dayTrade=true;if(type==='SELL')after.manualMatchedShares=num(manual);}else delete after.dayTrade;
    after=mobileNormalizeTransaction(after);
    if(old)next.appTransactions=next.appTransactions.map(t=>t.id===old.id?after:t);else next.appTransactions.push(after);
    action=old?'UPDATE_TRANSACTION':'CREATE_TRANSACTION';
@@ -574,7 +592,7 @@ export function buildOperation(raw,identity,portfolioId,op){
  // Editing amounts recomputes matching (as in A), but never leaves another sell without the inventory it had.
  const matched=(d,id)=>d.sellMatches.filter(m=>m.sellTransactionId===id).reduce((s,m)=>s+num(m.matchedShares),0);
  if(op.kind==='restoreBackup')return next;
- for(const tx of data.appTransactions.filter(t=>t.transactionType==='SELL'&&!t.borrowRebuyType&&t.id!==op.id)){
+ for(const tx of data.appTransactions.filter(t=>t.transactionType==='SELL'&&!t.borrowRebuyType&&t.dayTrade!==true&&t.id!==op.id)){
   if(matched(candidate,tx.id)<matched(data,tx.id))throw new Error('修改後，'+tx.tradeDate+' 的賣出會配不到足夠庫存。請先調整那筆賣出，或在 A 版處理。');
  }
  // Borrow sells must still find the lent shares in their source lots (A's validateBorrowSellSourceLots), e.g. after a source buy shrinks.
