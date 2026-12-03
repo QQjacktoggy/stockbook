@@ -945,3 +945,61 @@ test('當沖 buy recorded after the sells may tick which day-trade sells it offs
  r3=save(r3,{type:'buy',time:'09:20',qty:100,price:99,dayPicks:s3.id});
  assert.deepEqual(projectLedger(r3,who,pid).matches[s3.id].map(x=>[x.qty,x.price]),[[50,100]]);
 });
+
+// Switching away mid-sync: phones pause the page, and the running write may never answer or may lose its answer.
+// Unsent changes are kept on the phone (outbox) and resent; a write that did reach the cloud is not sent twice.
+function fakePage(){const t=new EventTarget();t.visibilityState='visible';t.set=v=>{t.visibilityState=v;t.dispatchEvent(new Event('visibilitychange'));};return t;}
+const fast={write:2000,resume:5,retry:5};
+const OUTBOX='stockbook-b-outbox-v1';
+async function savedTrades(docs){return (await decodeLedger(docs.get(head+'/chunks/chunk_0').data)).appTransactions.length;}
+async function phone(docs,extra={}){const m=mockSdk(docs),events=[],page=fakePage(),win=new EventTarget();const c=await createLedgerClient({}, {sdk:m.sdk,page,win,timing:fast,onSyncChange:e=>events.push(e),...extra});await c.reload();return {m,c,events,page,win,run:m.sdk[2].runTransaction,set tx(f){m.sdk[2].runTransaction=f;}};}
+test('A write that never answers after switching apps is given up on when the page is back, then resent once',()=>withStorage(async store=>{
+ const docs=await chunkedDocs(),p=await phone(docs);let calls=0;
+ p.tx=async(db,fn)=>{if(++calls===1){p.page.set('hidden');return new Promise(()=>{});}return p.run(db,fn);};
+ const before=p.c.view().trades.length;await p.c.commit({kind:'upsertTransaction',fields:fields()});
+ assert.ok(store.getItem(OUTBOX),'unsent change kept on the phone');
+ await new Promise(r=>setTimeout(r,30));assert.equal(p.c.syncing,true,'still waiting while the app is in the background');
+ p.page.set('visible');await p.c.idle();
+ assert.equal(p.events.some(e=>e.error),false);assert.equal(p.c.syncing,false);
+ assert.equal(await savedTrades(docs),fixture().appTransactions.length+1);assert.equal(p.c.view().trades.length,before+1);
+ assert.equal(store.getItem(OUTBOX),null,'outbox cleared once the cloud has it');
+}));
+test('A write that reached the cloud but lost its answer is not saved twice',()=>withStorage(async()=>{
+ const docs=await chunkedDocs(),p=await phone(docs);let calls=0;
+ p.tx=async(db,fn)=>{const v=await p.run(db,fn);if(++calls===1)throw Object.assign(new Error('Fetch failed'),{code:'unavailable'});return v;};
+ const before=p.c.view().trades.length;await p.c.commit({kind:'upsertTransaction',fields:fields()});await p.c.idle();
+ assert.equal(p.events.some(e=>e.error),false);assert.equal(await savedTrades(docs),fixture().appTransactions.length+1,'saved exactly once');
+ assert.equal(p.c.view().trades.length,before+1);
+ await p.c.commit({kind:'upsertTransaction',fields:fields({time:'10:40'})},{wait:true});
+ assert.equal(await savedTrades(docs),fixture().appTransactions.length+2,'later saves still work');
+}));
+test('A page closed before its save was sent sends it on the next visit, unless A changed the ledger meanwhile',()=>withStorage(async store=>{
+ for(const changedByA of [false,true]){
+  store.removeItem(OUTBOX);store.removeItem('stockbook-b-ledger-cache-v1');
+  const docs=await chunkedDocs(),first=await phone(docs);
+  first.tx=()=>new Promise(()=>{}); // the phone closes the page before the write answers
+  await first.c.commit({kind:'upsertTransaction',fields:fields()});
+  assert.ok(store.getItem(OUTBOX));assert.equal(await savedTrades(docs),fixture().appTransactions.length);
+  const shown=first.c.view().trades.length;await first.c.signOut().catch(()=>{});store.setItem(OUTBOX,store.getItem(OUTBOX)); // page gone
+  if(changedByA)docs.get(head).updatedAt='new-from-A';
+  const next=await phone(docs);await next.c.idle();
+  if(!changedByA){
+   assert.equal(next.c.view().trades.length,shown,'unsent change shown again');
+   assert.equal(await savedTrades(docs),fixture().appTransactions.length+1);assert.equal(next.events.some(e=>e.error),false);
+  }else{
+   assert.equal(next.m.writes,0,'nothing written over A');assert.equal(next.events.find(e=>e.error)?.lost,1,'the dropped change is reported');
+   assert.equal(next.c.view().updatedAt,'new-from-A');
+  }
+  assert.equal(store.getItem(OUTBOX),null);
+ }
+}));
+test('Offline: the change stays on screen and is sent when the connection comes back',()=>withStorage(async()=>{
+ const docs=await chunkedDocs(),p=await phone(docs,{timing:{...fast,retry:60000}});let online=false;
+ p.tx=async(db,fn)=>{if(!online)throw Object.assign(new Error('Fetch failed'),{code:'unavailable'});return p.run(db,fn);};
+ const before=p.c.view().trades.length;await p.c.commit({kind:'upsertTransaction',fields:fields()});
+ await new Promise(r=>setTimeout(r,30));
+ assert.equal(p.c.waiting,true);assert.ok(p.events.some(e=>e.waiting));assert.equal(p.c.view().trades.length,before+1,'still shown');assert.equal(p.m.writes,0);
+ await assert.rejects(p.c.reload(),/沒同步/);
+ online=true;p.win.dispatchEvent(new Event('online'));await p.c.idle();
+ assert.equal(p.c.waiting,false);assert.equal(p.events.some(e=>e.error),false);assert.equal(await savedTrades(docs),fixture().appTransactions.length+1);
+}));
