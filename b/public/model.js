@@ -196,7 +196,33 @@ function coverBorrows(raw,identity,portfolioId,op,data){
  });
  return out;
 }
+// 當沖 rest → 借自己的券: the day-trade sell keeps only the shares the day offset (fee and tax split by shares, whole dollars),
+// and the rest becomes a 借券賣出 lent from jack's own lots in tick order, so it waits for a 借券回補 instead of matching inventory.
+function dayTradeSplit(data,id){
+ const old=data.appTransactions.find(t=>t.id===id);
+ if(!old||old.transactionType!=='SELL'||old.dayTrade!==true||old.borrowRebuyType)throw new Error('只有當沖賣出可以把沒沖掉的轉成借券。');
+ const qty=num(old.shares),offset=dayTradeOffset(data,id),rest=qty-offset;
+ if(rest<=0)throw new Error('這筆當沖賣出當天已全部沖掉，沒有剩下的股數。');
+ if(referenced(data,old))throw new Error('這筆當沖賣出已有買回紀錄，請先刪掉那筆買回再轉借券。');
+ const keepFee=Math.floor(num(old.fee)*offset/qty),keepTax=Math.floor(num(old.tax)*offset/qty);
+ const base={type:'sell',account:old.brokerAccountId,code:old.securityId,date:old.tradeDate,time:old.tradeTime||'',price:num(old.price),note:old.note||'',category:old.strategyCategory||'TRADING'};
+ return {old,offset,rest,keep:{...base,qty:offset,fee:keepFee,tax:keepTax},lend:{...base,borrow:'sell',qty:rest,fee:Math.round((num(old.fee)-keepFee)*100)/100,tax:Math.round((num(old.tax)-keepTax)*100)/100}};
+}
+function shrinkDayTrade(raw,identity,portfolioId,split){
+ return split.offset>0?buildOperation(raw,identity,portfolioId,{kind:'upsertTransaction',id:split.old.id,fields:split.keep}):buildOperation(raw,identity,portfolioId,{kind:'deleteTransaction',id:split.old.id});
+}
+// The lots the rest may be lent from, counted as if the day-trade sell already kept only its offset shares.
+export function dayTradeBorrowOptions(raw,identity,portfolioId,id){
+ const {data}=evaluate(raw,identity,portfolioId);
+ const split=dayTradeSplit(data,id),shrunk=shrinkDayTrade(raw,identity,portfolioId,split);
+ return {rest:split.rest,offset:split.offset,options:borrowOptions(shrunk,identity,portfolioId,{account:split.lend.account,code:split.lend.code,date:split.lend.date})};
+}
 export function buildOperation(raw,identity,portfolioId,op){
+ if(op.kind==='dayTradeToBorrow'){
+  const {data}=evaluate(raw,identity,portfolioId),split=dayTradeSplit(data,op.id);
+  if(!String(op.sources||'').trim())throw new Error('請勾選要從哪幾批庫存借出。');
+  return buildOperation(shrinkDayTrade(raw,identity,portfolioId,split),identity,portfolioId,{kind:'upsertTransaction',fields:{...split.lend,sources:String(op.sources)}});
+ }
  const {data,user,portfolioId:pid}=evaluate(raw,identity,portfolioId);
  if(!canWrite(data,user,pid))throw new Error('這份投資帳本沒有編輯權限。');
  const next=mobileCloneLedger(raw),now=new Date().toISOString();next.appTransactions=next.appTransactions||[];
