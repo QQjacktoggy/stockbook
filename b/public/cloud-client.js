@@ -15,6 +15,16 @@ export function readLedgerCache(){
   return c;}catch{return null;}
 }
 export function clearLedgerCache(){try{storage()?.removeItem(CACHE_KEY);}catch{}}
+// Changes saved on this phone that the cloud may not have yet (see commit in createLedgerClient). Kept until the cloud has them.
+const OUTBOX_KEY='stockbook-b-outbox-v1';
+export function readOutbox(){
+ try{const text=storage()?.getItem(OUTBOX_KEY);if(!text)return null;const o=JSON.parse(text);
+  if(o?.v!==1||typeof o.uid!=='string'||typeof o.ns!=='string'||!o.base||!Array.isArray(o.ops)||!Array.isArray(o.attempts))return null;
+  return o;}catch{return null;}
+}
+function saveOutbox(o){
+ try{const s=storage();if(!s)return;if(!o?.ops.length){s.removeItem(OUTBOX_KEY);return;}s.setItem(OUTBOX_KEY,JSON.stringify(o));}catch{}
+}
 function writeLedgerCache(who,shot,{namespace='',portfolioId='',account='all'}={}){
  try{const s=storage();if(!s)return;
   if(typeof shot.payload!=='string'){clearLedgerCache();return;}
@@ -60,7 +70,8 @@ function startAuth(app,authModule){
  class AfterStartResolver extends Resolver{get _shouldInitProactively(){return false;}}
  return authModule.initializeAuth(app,{persistence:[authModule.indexedDBLocalPersistence,authModule.browserLocalPersistence,authModule.browserSessionPersistence],popupRedirectResolver:AfterStartResolver});
 }
-export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=null,fetcher=(...a)=>fetch(...a),onAuthChange=()=>{},onSyncChange=()=>{}}={}){
+export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=null,fetcher=(...a)=>fetch(...a),onAuthChange=()=>{},onSyncChange=()=>{},page=globalThis.document||null,win=globalThis,timing:timingIn={}}={}){
+ const timing={write:30000,resume:4000,retry:3000,...timingIn};
  const [appModule,authModule,firestoreModule]=injected||await Promise.all(SDK_FILES.map(url=>import(url)));
  const app=appModule.initializeApp(config,'stockbook-mobile-b'),auth=startAuth(app,authModule),db=firestoreModule.getFirestore(app);
  let baseline=null,raw=null,model=null,customNamespace='',busy=false,epoch=0,emailLoginPending=false,popupsWarm=false;
@@ -68,7 +79,7 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
  // B restores the user first and loads that frame right after, so Google popups still open straight from a tap.
  function warmPopups(){if(popupsWarm)return;popupsWarm=true;setTimeout(()=>{try{const r=auth._popupRedirectResolver;r?._initialize?.(auth)?.catch?.(()=>{});}catch{}},0);}
  // confirmed: the ledger as last read from or written to the cloud. raw/model may be ahead of it while saves are syncing.
- let confirmed=null,queued=null,flushing=null;
+ let confirmed=null,queued=null,flushing=null,outbox=null;
  const nativeAuth=createNativeAuth({auth,sdk:authModule,getEpoch:()=>epoch,getLedgerContext:()=>baseline?{ownerUid:baseline.main.ownerUid,namespace:baseline.ns}:null});
  function identity(){const u=auth.currentUser;if(!u?.email||!u.emailVerified)throw new Error('請使用已驗證的 Google 帳號登入。');return {uid:u.uid,email:u.email,displayName:u.displayName||''};}
  function refs(ns,count){return Array.from({length:count},(_,i)=>firestoreModule.doc(db,'stockLedgers',ns,'chunks','chunk_'+i));}
@@ -96,17 +107,41 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
  }
  async function reload({namespace=customNamespace,portfolioId=model?.portfolioId||'',account=model?.account||'all',fresh=false}={}){
   if(busy)throw new Error('正在儲存，請稍候。');
+  if(waiting)throw new Error('還有修改沒同步到雲端，連上網路後會自動送出；送出後再重新載入。');
   await idle();
   const who=identity(),ticket=++epoch,ns=namespaceFor(who.email,namespace);
   let shot=null;
   if(!fresh){try{shot=await cachedSnapshot(who,ns);}catch(error){if(String(error?.code||'').includes('permission-denied'))throw error;}}
   if(!shot)shot=await readSnapshot(ns);
-  const next=typeof shot.payload==='string'?await decodeLedger(shot.payload):structuredClone(shot.payload);
+  if(!outbox){const saved=readOutbox();if(saved&&saved.uid===who.uid&&saved.email===who.email)outbox=saved;}
+  const {lost}=await adopt(shot,who,{portfolioId,account,ticket,replay:true});
+  customNamespace=namespace;
+  writeLedgerCache(who,shot,{namespace,portfolioId:model.portfolioId,account:model.account});warmPopups();
+  // Changes this phone saved but could not send (the app was closed or switched away mid-sync) are sent now.
+  if(queued)flush().catch(()=>{});
+  if(lost)notify({error:conflictError(),lost});
+  return model;
+ }
+ // Takes a cloud snapshot as the new baseline and puts back this phone's unsent changes (the outbox) on top of it:
+ // - a pending write that did reach the cloud (its bRevision is there) is not sent twice;
+ // - unsent changes are re-applied only when the cloud is still the version they were made on;
+ // - if A or another device changed the ledger in between, they are dropped and reported (counted in lost).
+ async function adopt(shot,who,{portfolioId,account,ticket,replay}){
+  const cloud=typeof shot.payload==='string'?await decodeLedger(shot.payload):structuredClone(shot.payload);
+  let next=cloud,lost=0,ops=[];
+  const box=outbox&&outbox.uid===who.uid&&outbox.ns===shot.ns&&outbox.ops.length?outbox:null;
+  if(box){
+   const landed=box.attempts.find(a=>a.rev&&a.rev===shot.main.bRevision);
+   ops=landed?box.ops.filter(o=>o.seq>landed.upTo):box.ops;
+   if(!landed&&!(replay&&canonical(shot.main)===canonical(box.base))){lost=ops.length;ops=[];}
+   try{for(const o of ops)next=buildOperation(next,who,o.portfolioId,o.operation);}catch(error){console.error(error);lost+=ops.length;ops=[];next=cloud;}
+  }
   const projected=projectLedger(next,who,portfolioId,account);projected.updatedAt=shot.main.updatedAt||'';
   if(ticket!==epoch||auth.currentUser?.uid!==who.uid)throw new Error('登入狀態已改變，請重新載入。');
-  baseline=shot;raw=next;confirmed=next;model=projected;customNamespace=namespace;
-  writeLedgerCache(who,shot,{namespace,portfolioId:projected.portfolioId,account:projected.account});warmPopups();
-  return model;
+  if(box){box.ops=ops;box.attempts=[];box.base=shot.main;saveOutbox(box);}
+  baseline=shot;raw=next;confirmed=cloud;model=projected;
+  queued=ops.length?{raw:next,who,ticket,upTo:ops.at(-1).seq,count:ops.length}:null;
+  return {lost};
  }
  // First use: Firestore rules can't read a document that doesn't exist, so a read-then-write transaction can't tell "missing" from "denied".
  // B therefore creates the head and chunk_0 in one REST commit with an exists:false precondition: it can only create, never overwrite,
@@ -136,8 +171,10 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
  }
  // Saving feels instant, like A: the change is checked and shown at once, then written to the cloud in the background.
  // Each write still checks the cloud against the last version B read or wrote, so A's or another device's edits are never overwritten.
- // Saves made while one is syncing are merged into the next write. If a write fails, B reloads the cloud ledger
- // (so the screen never shows changes that are not in the cloud) and reports it through onSyncChange.
+ // Saves made while one is syncing are merged into the next write.
+ // Every unsent change is also kept on this phone (the outbox) until the cloud has it. Phones pause or close a page that is
+ // switched away from in the middle of a write; the write is then checked and resent when the page is back, or on the next visit.
+ // Only when A or another device changed the ledger in between are the unsent changes dropped, reported through onSyncChange.
  async function commit(operation,{wait=false}={}){
   if(busy)throw new Error('正在儲存，請勿重複送出。');
   if(!baseline||!raw||!model)throw new Error('正在載入最新的雲端帳本，請稍候幾秒再儲存。');
@@ -146,30 +183,66 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
   const candidate=buildOperation(raw,who,priorModel.portfolioId,operation);
   const projected=projectLedger(candidate,who,priorModel.portfolioId,priorModel.account);projected.updatedAt=priorModel.updatedAt;
   raw=candidate;model=projected;
-  queued={raw:candidate,who,ticket,count:(queued?.count||0)+1};
+  if(!outbox||outbox.uid!==who.uid||outbox.ns!==base.ns||!outbox.ops.length)outbox={v:1,uid:who.uid,email:who.email,ns:base.ns,base:base.main,ops:[],attempts:[]};
+  const seq=(outbox.ops.at(-1)?.seq||0)+1;
+  outbox.ops.push({seq,portfolioId:priorModel.portfolioId,operation});saveOutbox(outbox);
+  queued={raw:candidate,who,ticket,upTo:seq,count:(queued?.count||0)+1};
   const done=flush();
   if(wait){await done;return model;}
   done.catch(()=>{});
   return model;
  }
  function syncing(){return !!(flushing||queued);}
- function notify(extra={}){try{onSyncChange({pending:syncing(),...extra},client);}catch(error){console.error(error);}}
+ function notify(extra={}){try{onSyncChange({pending:syncing(),waiting,...extra},client);}catch(error){console.error(error);}}
  async function idle(){while(flushing)await flushing.catch(()=>{});}
+ // A request that was running when the phone switched away often never answers. It is given up on after a short wait once
+ // the page is visible again (or after timing.write), and the cloud is read to see whether it went through.
+ let current=null,waiting=false,wake=null,retryDelay=0;
+ function guarded(promise){
+  return new Promise((resolve,reject)=>{
+   const a={interrupted:pageHidden(),timer:null};
+   const settle=(fn,v)=>{if(current!==a)return;current=null;clearTimeout(a.timer);fn(v);};
+   a.fail=()=>settle(reject,Object.assign(new Error('雲端沒有回應。'),{code:'stockbook/timeout'}));
+   a.timer=setTimeout(a.fail,timing.write);current=a;
+   promise.then(v=>settle(resolve,v),e=>settle(reject,e));
+  });
+ }
+ function pageHidden(){return page?.visibilityState==='hidden';}
+ function onHidden(){if(current)current.interrupted=true;}
+ function onVisible(){const a=current;if(a?.interrupted)setTimeout(()=>{if(current===a)a.fail();},timing.resume);wakeUp();}
+ function wakeUp(){const w=wake;wake=null;w?.();}
+ function pause(){retryDelay=Math.min(Math.max(retryDelay*2,timing.retry),60000);return new Promise(resolve=>{const t=setTimeout(()=>{wake=null;resolve();},retryDelay);wake=()=>{clearTimeout(t);resolve();};});}
+ page?.addEventListener?.('visibilitychange',()=>pageHidden()?onHidden():onVisible());
+ win?.addEventListener?.('pageshow',onVisible);
+ win?.addEventListener?.('online',wakeUp);
+ function canRetry(error){
+  const code=String(error?.code||'');
+  return code==='stockbook/timeout'||code==='stockbook/conflict'||code.includes('unavailable')||code.includes('deadline-exceeded')||code.includes('aborted')||code.includes('network');
+ }
  function flush(){
   if(flushing)return flushing;
   flushing=(async()=>{
-   let failure=null,lost=0,ticket=epoch;
-   while(queued&&!failure){
-    // Let the screen close the form and redraw first; packing the ledger for upload takes a moment on a phone.
-    await new Promise(resolve=>setTimeout(resolve,0));
-    const job=queued;queued=null;lost=job.count;ticket=job.ticket;notify();
-    try{await write(job);}catch(error){failure=error;lost+=queued?.count||0;queued=null;}
-   }
-   flushing=null;
+   let failure=null,lost=0,ticket=epoch,revert=false;
+   try{
+    while(queued&&!failure){
+     // Let the screen close the form and redraw first; packing the ledger for upload takes a moment on a phone.
+     await new Promise(resolve=>setTimeout(resolve,0));
+     if(!queued)break;
+     const job=queued;queued=null;ticket=job.ticket;notify();
+     try{await write(job);retryDelay=0;continue;}
+     catch(error){
+      if(ticket!==epoch){failure=error;lost=job.count;break;} // signed out or switched account: the outbox on this phone keeps the changes for that account
+      if(!canRetry(error)){failure=error;lost=job.count+(queued?.count||0);queued=null;revert=true;break;}
+      queued=queued?{...queued,count:queued.count+job.count}:job;
+      try{lost=await recover(job.who,ticket,error);if(lost)failure=conflictError();}
+      catch(error2){failure=ticket!==epoch||canRetry(error2)?error2:error;lost=queued?.count||job.count;queued=null;revert=ticket===epoch;}
+     }
+    }
+   }finally{flushing=null;waiting=false;}
    if(!failure){notify();return;}
-   if(ticket===epoch){
+   if(ticket===epoch&&revert){
     // Never leave unsaved changes on screen: fall back to the last cloud version, then try to read the newest one.
-    baseline=null;
+    baseline=null;if(outbox){outbox.ops=[];outbox.attempts=[];saveOutbox(outbox);}
     if(confirmed){raw=confirmed;try{const who=identity();model=projectLedger(raw,who,model?.portfolioId||'',model?.account||'all');}catch{}}
     try{await reload({fresh:true});}catch(error){console.error(error);}
    }
@@ -178,15 +251,34 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
   })();
   return flushing;
  }
- async function write({raw:candidate,who,ticket}){
+ // Reads the cloud again after a write failed or never answered, waiting for the connection to come back if needed.
+ async function recover(who,ticket,error){
+  const conflict=String(error?.code||'')==='stockbook/conflict',ns=baseline?.ns||outbox?.ns;
+  for(;;){
+   if(ticket!==epoch)throw new Error('登入狀態已改變。');
+   try{
+    const shot=await guarded(readSnapshot(ns));
+    const {lost}=await adopt(shot,who,{portfolioId:model?.portfolioId||'',account:model?.account||'all',ticket,replay:!conflict});
+    writeLedgerCache(who,shot,{namespace:customNamespace,portfolioId:model.portfolioId,account:model.account});
+    waiting=false;return lost;
+   }catch(error2){
+    if(!canRetry(error2)||String(error2?.code||'')==='stockbook/conflict')throw error2;
+    waiting=true;notify();await pause();
+   }
+  }
+ }
+ async function write({raw:candidate,who,ticket,upTo}){
   const base=baseline;
   if(epoch!==ticket||auth.currentUser?.uid!==who.uid)throw new Error('登入狀態已改變，儲存已取消。');
   if(!base)throw new Error('請先載入原本的雲端帳本。');
   const payload=await compressLedger(candidate),chunks=[];
   for(let i=0;i<payload.length;i+=800000)chunks.push(payload.slice(i,i+800000));
   if(chunks.length>200)throw new Error('帳本超過 B 版可儲存的大小，這次未修改雲端資料。');
+  if(epoch!==ticket||auth.currentUser?.uid!==who.uid)throw new Error('登入狀態已改變，儲存已取消。');
   const updatedAt=new Date().toISOString(),bRevision=crypto.randomUUID();
-  await firestoreModule.runTransaction(db,async tx=>{
+  // Remember this attempt before sending it: if the answer is lost, its bRevision in the cloud shows it went through.
+  if(outbox){outbox.attempts.push({rev:bRevision,upTo});saveOutbox(outbox);}
+  await guarded(firestoreModule.runTransaction(db,async tx=>{
    if(epoch!==ticket||auth.currentUser?.uid!==who.uid)throw new Error('登入狀態已改變，儲存已取消。');
    // Head and chunks are read together (one round trip instead of two); the checks are unchanged.
    const headRef=firestoreModule.doc(db,'stockLedgers',base.ns),oldRefs=refs(base.ns,base.chunks.length);
@@ -200,12 +292,13 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
    const nextRefs=refs(base.ns,chunks.length);
    chunks.forEach((data,index)=>tx.set(nextRefs[index],{index,data,ownerUid:who.uid,updatedAt}));
    for(let i=chunks.length;i<base.chunks.length;i++)tx.delete(oldRefs[i]);
-  });
+  }));
   // Clear the old baseline immediately: a failed verification cannot trigger another stale write.
   baseline=null;
   if(epoch!==ticket||auth.currentUser?.uid!==who.uid)throw new Error('雲端儲存已完成，但登入狀態已改變，請重新登入確認。');
   baseline={ns:base.ns,main:{...base.main,namespace:base.ns,ownerUid:who.uid,ownerEmail:who.email,updatedAt,chunkCount:chunks.length,isCompressed:true,bRevision},chunks:chunks.map((data,index)=>({index,data,ownerUid:who.uid,updatedAt})),payload};
   delete baseline.main.state;confirmed=candidate;
+  if(outbox){outbox.ops=outbox.ops.filter(o=>o.seq>upTo);outbox.attempts=[];outbox.base=baseline.main;saveOutbox(outbox);}
   if(model)model.updatedAt=updatedAt;
   writeLedgerCache(who,baseline,{namespace:customNamespace,portfolioId:model?.portfolioId||'',account:model?.account||'all'});
  }
@@ -239,7 +332,7 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
    finally{emailLoginPending=false;publishAuth(auth.currentUser);}
   },
   async signIn(redirect=false){const provider=new authModule.GoogleAuthProvider();provider.setCustomParameters({prompt:'select_account'});if(redirect)return authModule.signInWithRedirect(auth,provider);return authModule.signInWithPopup(auth,provider);},
-  async signOut(){epoch++;driveAccess=null;baseline=null;raw=null;confirmed=null;model=null;clearLedgerCache();return authModule.signOut(auth);},
+  async signOut(){epoch++;waiting=false;wakeUp();outbox=null;driveAccess=null;baseline=null;raw=null;confirmed=null;model=null;clearLedgerCache();return authModule.signOut(auth);},
   reload,commit,createLedger,idle,
   view(){return model;},
   select(portfolioId,account='all'){if(!raw)throw new Error('請先載入帳本。');model=projectLedger(raw,identity(),portfolioId,account);model.updatedAt=baseline?.main.updatedAt||'';return model;},
@@ -262,9 +355,9 @@ export async function createLedgerClient(config,{sdk:injected=null,functionsSdk=
   driveConnect(){return callFunction('startDriveAuthorization',{namespace:baseline?.ns||namespaceFor(identity().email,customNamespace)});},
   driveRunNow(){return callFunction('runBackupNow');},
   driveDisconnect(){return callFunction('disconnectDrive');},
-  get user(){return auth.currentUser;},get namespace(){return baseline?.ns||'';},get busy(){return busy;},get syncing(){return syncing();}
+  get user(){return auth.currentUser;},get namespace(){return baseline?.ns||'';},get busy(){return busy;},get syncing(){return syncing();},get waiting(){return waiting;}
  };
- function publishAuth(user){if(!user){clearLedgerCache();warmPopups();}epoch++;driveAccess=null;baseline=null;raw=null;confirmed=null;model=null;onAuthChange(user,client);}
+ function publishAuth(user){if(!user){clearLedgerCache();warmPopups();}epoch++;waiting=false;wakeUp();driveAccess=null;baseline=null;raw=null;confirmed=null;model=null;if(outbox&&outbox.uid!==user?.uid)outbox=null;onAuthChange(user,client);}
  authModule.onAuthStateChanged(auth,user=>{if(!emailLoginPending)publishAuth(user);});
  try{nativeAuth.completeRedirectReauthentication(await authModule.getRedirectResult(auth));}catch(error){onAuthChange(auth.currentUser,client,error);}
  return client;

@@ -487,9 +487,9 @@ function stamp(v){if(!v)return '尚無時間';const d=new Date(v);return Number.
 function setState(next){state=next;stocks=next.stocks;accounts=next.accounts;}
 // Saves return at once and sync in the background (cloud-client commit). The badge shows a pending write; a failed one
 // puts the screen back to the cloud version and stays on screen until dismissed, so it can't be missed like a toast.
-function syncChanged({pending,error,lost},api){
+function syncChanged({pending,waiting,error,lost},api){
  if(api!==client)return;
- $('#sync-status').hidden=!pending;
+ const badge=$('#sync-status');badge.textContent=waiting?'等網路恢復後自動同步':'同步中…';badge.hidden=!pending;
  if(!error||!identity)return;
  const view=api.view();if(view){setState(view);render();}
  $('#sync-error').innerHTML='<div class="error"><span>剛才 '+(lost||1)+' 筆修改沒有存到雲端：'+esc(errorText(error))+' 畫面已改回雲端上最新的帳本，請檢查後再輸入一次沒存到的部分。</span><button class="link" data-dismiss-sync>知道了</button></div>';
