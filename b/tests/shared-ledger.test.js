@@ -3,7 +3,7 @@ import test from 'node:test';
 // Core transaction and SDK boundary tests use synthetic fixtures only.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {projectLedger,buildOperation,sellOptions,borrowOptions,exchangePreview,estimateCosts,starterLedger,taipeiToday,minimalLots,CATEGORIES,reportView,reportPdf,reportXls,missingBenchmarks,contentCount} from '../public/model.js';
+import {projectLedger,buildOperation,sellOptions,borrowOptions,dayTradeOptions,exchangePreview,estimateCosts,starterLedger,taipeiToday,minimalLots,CATEGORIES,reportView,reportPdf,reportXls,missingBenchmarks,contentCount} from '../public/model.js';
 import {mobileBackupEnvelope,mobileParseBackup,mobileExecutionChecksum} from '../public/legacy-engine.js';
 import {parseFolderId,latestByAccount,listCsvFiles,downloadCsv,decodeCsv,DRIVE_SCOPE} from '../public/drive-import.js';
 import {fetchQuote,benchmarkFor,yahooSymbolFor} from '../public/quotes.js';
@@ -794,4 +794,102 @@ test('A mistaken borrow sell can be deleted or made smaller even if cash goes ba
  const smaller=buildOperation(next,who,pid,{kind:'upsertTransaction',id:borrow.id,fields:fields({type:'sell',borrow:'sell',qty:10,price:110,fee:0,tax:0,sources:buy.id})});
  assert.equal(smaller.appTransactions.find(t=>t.id===borrow.id).shares,10);
  assert.ok(projectLedger(smaller,who,pid).cash['review-a']<0);
+});
+// 當沖: day-trade buys and sells of one account, stock and day offset first (trade time order); the rest is matched normally.
+test('當沖 buys and sells offset the same day in time order; the rest becomes inventory or a normal sell',()=>{
+ const base=fixture(),save=(r,o)=>buildOperation(r,who,pid,{kind:'upsertTransaction',fields:fields({dayTrade:'1',fee:0,tax:0,...o})});
+ const held=d=>projectLedger(d,who,pid).lots.filter(l=>l.account==='review-a').reduce((s,l)=>s+l.qty,0),start=held(base);
+ // Sold first, bought back later the same day: fully offset, no inventory change, no 買回計畫.
+ let raw=save(base,{type:'sell',time:'09:10',qty:100,price:105});const sell=raw.appTransactions.at(-1);
+ assert.equal(sell.dayTrade,true);assert.equal(sell.linkedBuyTransactionId,'');assert.equal(sell.strategyCategory,'LONG_TERM','the chosen category is kept');
+ raw=save(raw,{type:'buy',time:'09:30',qty:100,price:100});
+ let m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[sell.id].map(x=>[x.qty,x.price,x.dayTrade,x.profit]),[[100,100,true,500]]);
+ assert.equal(held(raw),start,'the offset buy adds no inventory');
+ assert.ok(!m.rebuy.some(r=>r.id===sell.id),'an offset sell waits for no buy-back');
+ const t=m.trades.find(x=>x.id===sell.id);assert.equal(t.dayTrade,true);assert.equal(t.dayOffset,100);
+ // Two buys, one bigger sell later: the earlier buy is offset first, the later buy keeps the rest as inventory.
+ raw=save(base,{type:'buy',time:'09:00',qty:300,price:100,category:''});
+ assert.equal(raw.appTransactions.at(-1).strategyCategory,'TRADING','day trades default to 交易部位');
+ raw=save(raw,{type:'buy',time:'09:05',qty:200,price:101});const late=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'sell',time:'10:00',qty:400,price:103});
+ m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[raw.appTransactions.at(-1).id].map(x=>[x.qty,x.price]),[[300,100],[100,101]]);
+ assert.deepEqual(m.lots.filter(l=>l.buyTx===late.id).map(l=>l.qty),[100]);assert.equal(held(raw),start+100);
+ // Recorded without times: entry order decides.
+ raw=save(base,{type:'buy',time:'',qty:100,price:99});raw=save(raw,{type:'buy',time:'',qty:100,price:98});const second=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'sell',time:'',qty:100,price:100});
+ assert.deepEqual(projectLedger(raw,who,pid).lots.filter(l=>l.buyTx===second.id).map(l=>l.qty),[100],'the first recorded buy is offset, the second stays');
+});
+test('當沖 sell beyond the day\'s buys takes inventory (high price first, 調整配對 later) and waits for a buy-back on the rest only',()=>{
+ const base=fixture(),save=(r,o)=>buildOperation(r,who,pid,{kind:'upsertTransaction',fields:fields({dayTrade:'1',fee:0,tax:0,...o})});
+ let raw=save(base,{type:'buy',time:'09:00',qty:100,price:100});const buy=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'sell',time:'09:20',qty:150,price:104});const sell=raw.appTransactions.at(-1);
+ let m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[sell.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,100,true],[50,105,false]],'offset first, then the 105 lot (highest price)');
+ assert.equal(m.rebuy.find(r=>r.id===sell.id).qty,50,'only the 50 not offset wait for a buy-back');
+ // 調整配對 covers only the rest, and the same-day buy is not offered again.
+ const options=sellOptions(raw,who,pid,{account:'review-a',code:'sec-0050',date:taipeiToday(),id:sell.id});
+ assert.ok(!options.some(o=>o.value===buy.id),'the offset buy is not offered');
+ assert.throws(()=>buildOperation(raw,who,pid,{kind:'updateMatch',id:sell.id,sources:'demo-buy-a',shares:60}),/1 到 50/);
+ const moved=buildOperation(raw,who,pid,{kind:'updateMatch',id:sell.id,sources:'demo-buy-a',shares:50});
+ assert.deepEqual(projectLedger(moved,who,pid).matches[sell.id].map(x=>[x.qty,x.price]),[[100,100],[50,100]]);
+ // A note edit keeps the chosen matching; changing the shares starts the matching over.
+ const noted=buildOperation(moved,who,pid,{kind:'upsertTransaction',id:sell.id,fields:fields({type:'sell',time:'09:20',qty:150,price:104,fee:0,tax:0,note:'改備註',sources:''})});
+ assert.equal(noted.appTransactions.find(t=>t.id===sell.id).linkedBuyTransactionId,'demo-buy-a');
+ const resized=buildOperation(moved,who,pid,{kind:'upsertTransaction',id:sell.id,fields:fields({type:'sell',time:'09:20',qty:100,price:104,fee:0,tax:0,sources:''})});
+ const r=resized.appTransactions.find(t=>t.id===sell.id);assert.equal(r.linkedBuyTransactionId,'');assert.equal(r.dayTrade,true);
+ assert.ok(!projectLedger(resized,who,pid).rebuy.some(x=>x.id===sell.id),'now fully offset');
+ assert.throws(()=>buildOperation(resized,who,pid,{kind:'updateMatch',id:sell.id,sources:'demo-buy-a'}),/全部沖掉/);
+ // Sold first with too little inventory: allowed (the day is not over); the rest is unmatched until a day-trade buy comes.
+ raw=save(base,{type:'sell',account:'review-b',time:'09:00',qty:300,price:103});const early=raw.appTransactions.at(-1);
+ assert.deepEqual(projectLedger(raw,who,pid).matches[early.id].map(x=>x.qty),[100]);
+ raw=save(raw,{type:'buy',account:'review-b',time:'11:00',qty:200,price:101});const cover=raw.appTransactions.at(-1);
+ assert.deepEqual(projectLedger(raw,who,pid).matches[early.id].map(x=>[x.qty,x.dayTrade]),[[200,true],[100,false]]);
+ // Deleting that buy is allowed even though the sell is left short again.
+ const gone=buildOperation(raw,who,pid,{kind:'deleteTransaction',id:cover.id});
+ assert.deepEqual(projectLedger(gone,who,pid).matches[early.id].map(x=>x.qty),[100]);
+});
+test('當沖 never offsets other days, other accounts or normal trades, and cannot also be 買回 or 借券',()=>{
+ const base=fixture(),save=(r,o)=>buildOperation(r,who,pid,{kind:'upsertTransaction',fields:fields({fee:0,tax:0,...o})});
+ let raw=save(base,{dayTrade:'1',type:'buy',date:'2026-09-30',qty:100,price:100});
+ raw=save(raw,{type:'buy',qty:100,price:100});
+ raw=save(raw,{dayTrade:'1',type:'buy',account:'review-b',qty:100,price:100});
+ raw=save(raw,{dayTrade:'1',type:'sell',qty:100,price:104});const sell=raw.appTransactions.at(-1);
+ const m=projectLedger(raw,who,pid);
+ assert.ok(m.matches[sell.id].every(x=>!x.dayTrade),'nothing to offset');assert.equal(m.rebuy.find(r=>r.id===sell.id).qty,100);
+ const rebuyId=projectLedger(base,who,pid).rebuy[0].id;
+ assert.throws(()=>save(base,{dayTrade:'1',type:'buy',rebuyIds:rebuyId}),/當沖/);
+ assert.throws(()=>save(base,{dayTrade:'1',type:'sell',borrow:'sell',sources:'demo-buy-a'}),/當沖/);
+ // A normal sell keeps its old behaviour (no dayTrade field).
+ const normal=save(base,{type:'sell',qty:10}).appTransactions.at(-1);assert.equal(Object.hasOwn(normal,'dayTrade'),false);
+});
+test('當沖 sell may tick which day-trade buys it offsets (tick order); only those are offset, the rest is matched normally',()=>{
+ const base=fixture(),save=(r,o)=>buildOperation(r,who,pid,{kind:'upsertTransaction',fields:fields({dayTrade:'1',fee:0,tax:0,...o})});
+ let raw=save(base,{type:'buy',time:'09:00',qty:100,price:100});const a=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'buy',time:'09:05',qty:100,price:102});const b=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'buy',time:'09:10',qty:100,price:101});const c=raw.appTransactions.at(-1);
+ assert.deepEqual(dayTradeOptions(raw,who,pid,{account:'review-a',code:'sec-0050',date:taipeiToday()}).map(o=>[o.id,o.free]),[[a.id,100],[b.id,100],[c.id,100]]);
+ // Ticked c then b for 150 shares: c fully, then 50 of b; a stays as inventory.
+ raw=save(raw,{type:'sell',time:'10:00',qty:150,price:103,dayPicks:c.id+','+b.id});const s1=raw.appTransactions.at(-1);
+ assert.equal(s1.dayTradeBuyIds,c.id+','+b.id);
+ let m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[s1.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,101,true],[50,102,true]]);
+ // An unticked sell (even an earlier one) uses what the ticked sells left, in time order.
+ raw=save(raw,{type:'sell',time:'09:30',qty:120,price:104});const s2=raw.appTransactions.at(-1);
+ m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[s1.id].map(x=>[x.qty,x.price]),[[100,101],[50,102]],'ticked sells go first');
+ assert.deepEqual(m.matches[s2.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,100,true],[20,102,true]]);
+ assert.equal(m.lots.filter(l=>[a.id,b.id,c.id].includes(l.buyTx)).reduce((n,l)=>n+l.qty,0),30);
+ // Ticking fewer shares than sold: the rest is matched to inventory, not to other day-trade buys.
+ let r2=save(base,{type:'buy',time:'09:00',qty:100,price:100});const d=r2.appTransactions.at(-1);
+ r2=save(r2,{type:'buy',time:'09:05',qty:100,price:99});const e=r2.appTransactions.at(-1);
+ r2=save(r2,{type:'sell',time:'10:00',qty:150,price:103,dayPicks:e.id});const s3=r2.appTransactions.at(-1);
+ assert.deepEqual(projectLedger(r2,who,pid).matches[s3.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,99,true],[50,105,false]]);
+ assert.equal(projectLedger(r2,who,pid).rebuy.find(x=>x.id===s3.id).qty,50);
+ // Editing the ticks re-offsets; a buy of another day or a normal buy cannot be ticked.
+ const re=buildOperation(r2,who,pid,{kind:'upsertTransaction',id:s3.id,fields:fields({type:'sell',time:'10:00',qty:150,price:103,fee:0,tax:0,dayPicks:d.id+','+e.id})});
+ assert.deepEqual(projectLedger(re,who,pid).matches[s3.id].map(x=>[x.qty,x.price]),[[100,100],[50,99]]);
+ assert.throws(()=>save(r2,{type:'sell',qty:10,price:103,dayPicks:'demo-buy-a'}),/當沖買進/);
+ assert.throws(()=>save(r2,{type:'sell',qty:10,price:103,dayPicks:e.id+','+e.id}),/當沖買進/);
 });
