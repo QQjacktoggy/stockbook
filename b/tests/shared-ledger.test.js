@@ -3,7 +3,7 @@ import test from 'node:test';
 // Core transaction and SDK boundary tests use synthetic fixtures only.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {projectLedger,buildOperation,sellOptions,borrowOptions,exchangePreview,estimateCosts,starterLedger,taipeiToday,minimalLots,CATEGORIES,reportView,reportPdf,reportXls,missingBenchmarks,contentCount} from '../public/model.js';
+import {projectLedger,buildOperation,sellOptions,borrowOptions,dayTradeOptions,exchangePreview,estimateCosts,starterLedger,taipeiToday,minimalLots,CATEGORIES,reportView,reportPdf,reportXls,missingBenchmarks,contentCount} from '../public/model.js';
 import {mobileBackupEnvelope,mobileParseBackup,mobileExecutionChecksum} from '../public/legacy-engine.js';
 import {parseFolderId,latestByAccount,listCsvFiles,downloadCsv,decodeCsv,DRIVE_SCOPE} from '../public/drive-import.js';
 import {fetchQuote,benchmarkFor,yahooSymbolFor} from '../public/quotes.js';
@@ -863,4 +863,33 @@ test('當沖 never offsets other days, other accounts or normal trades, and cann
  assert.throws(()=>save(base,{dayTrade:'1',type:'sell',borrow:'sell',sources:'demo-buy-a'}),/當沖/);
  // A normal sell keeps its old behaviour (no dayTrade field).
  const normal=save(base,{type:'sell',qty:10}).appTransactions.at(-1);assert.equal(Object.hasOwn(normal,'dayTrade'),false);
+});
+test('當沖 sell may tick which day-trade buys it offsets (tick order); only those are offset, the rest is matched normally',()=>{
+ const base=fixture(),save=(r,o)=>buildOperation(r,who,pid,{kind:'upsertTransaction',fields:fields({dayTrade:'1',fee:0,tax:0,...o})});
+ let raw=save(base,{type:'buy',time:'09:00',qty:100,price:100});const a=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'buy',time:'09:05',qty:100,price:102});const b=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'buy',time:'09:10',qty:100,price:101});const c=raw.appTransactions.at(-1);
+ assert.deepEqual(dayTradeOptions(raw,who,pid,{account:'review-a',code:'sec-0050',date:taipeiToday()}).map(o=>[o.id,o.free]),[[a.id,100],[b.id,100],[c.id,100]]);
+ // Ticked c then b for 150 shares: c fully, then 50 of b; a stays as inventory.
+ raw=save(raw,{type:'sell',time:'10:00',qty:150,price:103,dayPicks:c.id+','+b.id});const s1=raw.appTransactions.at(-1);
+ assert.equal(s1.dayTradeBuyIds,c.id+','+b.id);
+ let m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[s1.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,101,true],[50,102,true]]);
+ // An unticked sell (even an earlier one) uses what the ticked sells left, in time order.
+ raw=save(raw,{type:'sell',time:'09:30',qty:120,price:104});const s2=raw.appTransactions.at(-1);
+ m=projectLedger(raw,who,pid);
+ assert.deepEqual(m.matches[s1.id].map(x=>[x.qty,x.price]),[[100,101],[50,102]],'ticked sells go first');
+ assert.deepEqual(m.matches[s2.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,100,true],[20,102,true]]);
+ assert.equal(m.lots.filter(l=>[a.id,b.id,c.id].includes(l.buyTx)).reduce((n,l)=>n+l.qty,0),30);
+ // Ticking fewer shares than sold: the rest is matched to inventory, not to other day-trade buys.
+ let r2=save(base,{type:'buy',time:'09:00',qty:100,price:100});const d=r2.appTransactions.at(-1);
+ r2=save(r2,{type:'buy',time:'09:05',qty:100,price:99});const e=r2.appTransactions.at(-1);
+ r2=save(r2,{type:'sell',time:'10:00',qty:150,price:103,dayPicks:e.id});const s3=r2.appTransactions.at(-1);
+ assert.deepEqual(projectLedger(r2,who,pid).matches[s3.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,99,true],[50,105,false]]);
+ assert.equal(projectLedger(r2,who,pid).rebuy.find(x=>x.id===s3.id).qty,50);
+ // Editing the ticks re-offsets; a buy of another day or a normal buy cannot be ticked.
+ const re=buildOperation(r2,who,pid,{kind:'upsertTransaction',id:s3.id,fields:fields({type:'sell',time:'10:00',qty:150,price:103,fee:0,tax:0,dayPicks:d.id+','+e.id})});
+ assert.deepEqual(projectLedger(re,who,pid).matches[s3.id].map(x=>[x.qty,x.price]),[[100,100],[50,99]]);
+ assert.throws(()=>save(r2,{type:'sell',qty:10,price:103,dayPicks:'demo-buy-a'}),/當沖買進/);
+ assert.throws(()=>save(r2,{type:'sell',qty:10,price:103,dayPicks:e.id+','+e.id}),/當沖買進/);
 });

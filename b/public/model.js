@@ -28,7 +28,7 @@ export function projectLedger(raw,identity,portfolioId='',account='all'){
  const lots=mobileInventory(data).filter(l=>l.portfolioId===pid&&num(l.remainingShares)>0).map(l=>({id:l.id,source:l.sourceTransactionId||l.buyTransactionId,code:l.securityId,qty:num(l.remainingShares),cost:num(l.buyPrice),basis:mobileBasis(data,l),date:l.buyDate,account:l.brokerAccountId,borrowed:num(l.borrowedShares),buyTx:l.buyTransactionId,original:num(l.originalShares),exchangeable:mobileExchangeEligible(l),adjusted:num(l.manualCostAdjustment),quoteTime:stocks[l.securityId]?.quoteTime||''}));
  const cashKinds={DEPOSIT:'deposit',WITHDRAW:'withdraw',DIVIDEND:'dividend',INTEREST:'interest'};
  const isReferenced=referenceIndex(raw,true);
- const trades=scoped(data,pid,'appTransactions').filter(t=>t.userId===user.id&&(['BUY','SELL'].includes(t.transactionType)||cashKinds[t.transactionType])).map(t=>{const amounts=mobileAmounts(data,t),cashKind=cashKinds[t.transactionType],refd=!cashKind&&isReferenced(t.id);return {id:t.id,type:cashKind||(t.transactionType==='BUY'?'buy':'sell'),cash:!!cashKind,code:t.securityId,qty:num(t.shares),price:num(t.price),date:t.tradeDate,time:t.tradeTime||'',account:t.brokerAccountId,fee:num(t.fee),tax:num(t.tax),net:amounts.netAmount,note:t.note||'',calibration:!!t.cashCalibration,recorded:t.createdAt||'',borrow:t.borrowRebuyType||'',dayTrade:t.dayTrade===true&&!t.borrowRebuyType,dayOffset:t.dayTrade===true&&t.transactionType==='SELL'?dayTradeOffset(data,t.id):0,cycle:t.rebuyCycleId||'',borrowSources:t.sourceInventoryLotId||'',manual:num(t.manualMatchedShares),rebuyIds:t.rebuySellTransactionIds||'',linked:!cashKind&&(!!t.rebuySellTransactionIds||refd),refd,category:t.strategyCategory||'LONG_TERM',sources:t.linkedBuyTransactionId||'',aligned:amounts.isBrokerAligned,canEdit:true};});
+ const trades=scoped(data,pid,'appTransactions').filter(t=>t.userId===user.id&&(['BUY','SELL'].includes(t.transactionType)||cashKinds[t.transactionType])).map(t=>{const amounts=mobileAmounts(data,t),cashKind=cashKinds[t.transactionType],refd=!cashKind&&isReferenced(t.id);return {id:t.id,type:cashKind||(t.transactionType==='BUY'?'buy':'sell'),cash:!!cashKind,code:t.securityId,qty:num(t.shares),price:num(t.price),date:t.tradeDate,time:t.tradeTime||'',account:t.brokerAccountId,fee:num(t.fee),tax:num(t.tax),net:amounts.netAmount,note:t.note||'',calibration:!!t.cashCalibration,recorded:t.createdAt||'',borrow:t.borrowRebuyType||'',dayPicks:t.dayTradeBuyIds||'',dayTrade:t.dayTrade===true&&!t.borrowRebuyType,dayOffset:t.dayTrade===true&&t.transactionType==='SELL'?dayTradeOffset(data,t.id):0,cycle:t.rebuyCycleId||'',borrowSources:t.sourceInventoryLotId||'',manual:num(t.manualMatchedShares),rebuyIds:t.rebuySellTransactionIds||'',linked:!cashKind&&(!!t.rebuySellTransactionIds||refd),refd,category:t.strategyCategory||'LONG_TERM',sources:t.linkedBuyTransactionId||'',aligned:amounts.isBrokerAligned,canEdit:true};});
  const rebuy=scoped(data,pid,'rebuyTasks').filter(t=>['OPEN','PARTIAL_FILLED'].includes(t.status)&&num(t.remainingRebuyShares)>0).map(t=>({id:t.sellTransactionId,code:t.securityId,account:t.brokerAccountId,date:t.sellDate,price:t.sellPrice,target:t.targetRebuyPrice,qty:t.remainingRebuyShares,sold:num(t.sellShares)}));
  const txById=new Map(data.appTransactions.map(t=>[t.id,t])),lotById=new Map(data.buyLots.map(l=>[l.id,l]));
  const lentNow=mobileBorrowAllocations(data).lent;
@@ -74,6 +74,13 @@ function matchableLots(data,account,symbol,date,sellId){
  for(const m of data.sellMatches)if(sellId&&m.sellTransactionId===sellId&&m.dayTrade){const lot=lotById.get(m.buyLotId),key=lot?.sourceTransactionId||lot?.buyTransactionId;if(key)held.set(key,(held.get(key)||0)+num(m.matchedShares));}
  return held.size?options.map(o=>({...o,shares:num(o.shares)-(held.get(o.value)||0)})).filter(o=>o.shares>0):options;
 }
+// 當沖 buys a day-trade sell may tick: same account, stock and day, with the shares not yet offset by other sells.
+export function dayTradeOptions(raw,identity,portfolioId,fields){
+ const {data,portfolioId:pid}=evaluate(raw,identity,portfolioId),lotByBuy=new Map(data.buyLots.map(l=>[l.buyTransactionId,l])),lotById=new Map(data.buyLots.map(l=>[l.id,l]));
+ const mine=new Map();for(const m of data.sellMatches)if(fields.id&&m.sellTransactionId===fields.id&&m.dayTrade){const b=lotById.get(m.buyLotId)?.buyTransactionId;mine.set(b,(mine.get(b)||0)+num(m.matchedShares));}
+ return dayTradeBuys(data,pid,fields.account,fields.code,fields.date).map(t=>({id:t.id,time:t.tradeTime||'',price:num(t.price),qty:num(t.shares),free:num(lotByBuy.get(t.id)?.remainingShares)+(mine.get(t.id)||0)}));
+}
+function dayTradeBuys(data,pid,account,code,date){return data.appTransactions.filter(t=>t.portfolioId===pid&&t.transactionType==='BUY'&&t.dayTrade===true&&!t.borrowRebuyType&&!t.rebuySellTransactionIds&&t.brokerAccountId===account&&t.securityId===code&&t.tradeDate===date);}
 function dayTradeOffset(data,sellId){return data.sellMatches.filter(m=>m.sellTransactionId===sellId&&m.dayTrade).reduce((s,m)=>s+num(m.matchedShares),0);}
 export function borrowOptions(raw,identity,portfolioId,fields){
  const {data}=evaluate(raw,identity,portfolioId),sec=data.securities.find(s=>s.id===fields.code);
@@ -512,7 +519,14 @@ export function buildOperation(raw,identity,portfolioId,op){
    const dayTrade=old?old.dayTrade===true&&!borrow:f.dayTrade===true||f.dayTrade==='1';
    if(dayTrade&&!old&&(borrow||String(f.rebuyIds||'').trim()||String(f.cycle||'').trim()))throw new Error('當沖不能同時是買回或借券交易。');
    const sourceField=borrow==='BORROW_SELL'?'sourceInventoryLotId':'linkedBuyTransactionId';
-   const financialChanged=old&&(placeChanged||num(old.price)!==price||num(old.fee)!==fee||num(old.tax)!==tax||(type==='SELL'&&!dayTrade&&Object.hasOwn(f,'sources')&&String(f.sources)!==String(old[sourceField]||'')));
+   // Ticked 當沖 buys (tick order) a day-trade sell offsets; none ticked: time order.
+   let dayPicks=old?String(old.dayTradeBuyIds||''):'';
+   if(dayTrade&&type==='SELL'&&(!old||Object.hasOwn(f,'dayPicks'))){
+    const ids=String(f.dayPicks||'').split(',').map(x=>x.trim()).filter(Boolean),allowed=new Set(dayTradeBuys(data,pid,f.account,f.code,f.date).map(t=>t.id));
+    if(new Set(ids).size!==ids.length||ids.some(id=>!allowed.has(id)))throw new Error('勾選的當沖買進要是同一天、同帳戶、同股票的當沖買進，請重新勾選。');
+    dayPicks=ids.join(',');
+   }
+   const financialChanged=old&&(placeChanged||num(old.price)!==price||num(old.fee)!==fee||num(old.tax)!==tax||(type==='SELL'&&!dayTrade&&Object.hasOwn(f,'sources')&&String(f.sources)!==String(old[sourceField]||''))||(dayTrade&&dayPicks!==String(old.dayTradeBuyIds||'')));
    // A lets a cost-exchanged buy change size or price and keeps the old adjustment; B asks for the exchange to be undone first.
    if(type==='BUY'&&old&&(placeChanged||num(old.price)!==price)&&(next.inventoryCostExchanges||[]).some(x=>x.sourceBuyTransactionId===old.id||(x.lotAdjustments||[]).some(a=>a.buyTransactionId===old.id)))throw new Error('這筆買進做過成本交換。請先在庫存頁撤銷成本交換，再修改日期、帳戶、股數或價格。');
    // Borrow sells and borrow buy-backs follow A's quick entry rules (validateBorrowSellSourceLots and the cycle checks).
@@ -563,7 +577,7 @@ export function buildOperation(raw,identity,portfolioId,op){
    const category=rebuyList.length?'REBUY':!old&&dayTrade&&!f.category?'TRADING':CATEGORIES.includes(f.category)?f.category:(old?.strategyCategory||'LONG_TERM');
    entityId=old?.id||'tx-b-'+crypto.randomUUID();
    after={...(old||{sourceType:'MANUAL'}),borrowRebuyType:borrow,sourceInventoryLotId:borrow==='BORROW_SELL'?borrowSources:'',rebuyCycleId:borrow==='REBUY_FILL'?cycleId:'',id:entityId,userId:user.id,portfolioId:pid,brokerId:account.brokerId,brokerAccountId:account.id,securityId:security.id,transactionType:type,tradeDate:f.date,tradeTime:f.time||'',price,shares:qty,fee,tax,strategyCategory:category,linkedBuyTransactionId:type==='SELL'?(borrow?'':sources):(old?.linkedBuyTransactionId||''),rebuySellTransactionIds:type==='BUY'?rebuyList.join(','):'',buyIntent:type==='BUY'?(rebuyList.length?'REBUY':(old?.buyIntent||'NEW')):'',note:String(f.note||'').slice(0,4000),createdAt:old?.createdAt||now,updatedAt:now};
-   if(dayTrade){after.dayTrade=true;if(type==='SELL')after.manualMatchedShares=num(manual);}else delete after.dayTrade;
+   if(dayTrade){after.dayTrade=true;if(type==='SELL'){after.manualMatchedShares=num(manual);after.dayTradeBuyIds=dayPicks;}}else{delete after.dayTrade;delete after.dayTradeBuyIds;}
    after=mobileNormalizeTransaction(after);
    if(old)next.appTransactions=next.appTransactions.map(t=>t.id===old.id?after:t);else next.appTransactions.push(after);
    action=old?'UPDATE_TRANSACTION':'CREATE_TRANSACTION';

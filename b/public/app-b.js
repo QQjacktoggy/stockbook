@@ -184,7 +184,7 @@ function form(type='buy',code='',id='',keep={}){
  const cat=buyBack?'REBUY':old?.category||(dayTrade&&!keep.dayCategory?'TRADING':keep.category)||'LONG_TERM',cats=Object.keys(CATEGORY_NAMES).concat(Object.hasOwn(CATEGORY_NAMES,cat)?[]:[cat]);
  const price=old?.price||(symbol===keep.code&&keep.price)||(kind==='rebuy'&&chosen[0]?.target)||stocks[symbol]?.price||(kind==='cycle'&&chosen[0]?.price)||'',qty=old?.qty||keep.qty||pickQty||100,word=dayTrade?(sell?'當沖賣出':'當沖買進'):borrowSell?'借券賣出':cyc||kind==='cycle'?'借券回補':kind==='rebuy'?'買回':sell?'賣出':'買進';
  const minDate=chosen.map(x=>x.date).sort().pop()||cyc?.date||'',accountChoices=accounts.filter(a=>a.id!=='all'&&(!lockPlace||a.id===acc));
- const dayHint='<p class="hint kind-hint">當沖暫買賣：同一天、同帳戶、同股票的當沖買進和當沖賣出，先依成交時間互相沖掉算損益（沒填時間依記帳順序）。當天沒沖掉的，買進變一般庫存；賣出再扣庫存（高價優先，可到交易明細「調整配對」）並列入買回計畫。</p>';
+ const dayHint='<p class="hint kind-hint">當沖暫買賣：同一天、同帳戶、同股票的當沖買進和當沖賣出，先互相沖掉算損益：當沖賣出可勾要沖哪幾筆（依勾選順序），沒勾就照成交時間（沒填時間依記帳順序）。當天沒沖掉的，買進變一般庫存；賣出再扣庫存（高價優先，可到交易明細「調整配對」）並列入買回計畫。</p>';
  const kindTab=(attr,v,label,on)=>'<button type="button" class="'+(on?'active':'')+'" '+attr+'="'+v+'" aria-pressed="'+on+'">'+label+'</button>',count=n=>n?' '+n:'';
  const kindTabs=kind?'<div class="tabs kind-tabs" role="group" aria-label="買入用途">'+kindTab('data-buy-kind','new','一般買進',kind==='new')+kindTab('data-buy-kind','rebuy','買回計畫'+count(openRebuy.filter(r=>r.account===acc).length),kind==='rebuy')+kindTab('data-buy-kind','cycle','借券回補'+count(openCyc.filter(c=>c.account===acc).length),kind==='cycle')+kindTab('data-buy-kind','day','當沖',kind==='day')+'</div>'+(kind==='day'?dayHint:'')
   :sell&&!old?'<div class="tabs kind-tabs" role="group" aria-label="賣出方式">'+kindTab('data-sell-kind','','一般賣出',!borrowSell&&!daySell)+kindTab('data-sell-kind','sell','借券賣出',borrowSell)+kindTab('data-sell-kind','day','當沖',daySell)+'</div>'+(daySell?dayHint:'')+(borrowSell?'<p class="hint kind-hint">股票借出賣掉，之後用「借券回補」買回；庫存不會配對結清，也不列入買回計畫。</p>':''):'';
@@ -206,14 +206,19 @@ function form(type='buy',code='',id='',keep={}){
  updateEstimate(true);
 }
 function updateEstimate(rebuild=false){const f=$('#trade-form');if(!f)return;const sell=f.elements.type.value==='sell';
- if(sell&&rebuild&&formFields().dayTrade){const options=client.sellOptions(formFields());f._options=[];f._dayHeld=options.reduce((s,o)=>s+o.shares,0);
-  $('#sell-options').innerHTML='<p class="hint">當沖賣出不用先選庫存：當天沒沖掉的股數才會扣庫存。</p>';}
+ if(sell&&rebuild&&formFields().dayTrade){const d=formFields(),options=client.sellOptions(d),buys=client.dayTradeOptions(d),old=state.trades.find(t=>t.id===d.id),was=(old?.dayPicks||'').split(',').filter(id=>buys.some(b=>b.id===id));f._options=[];f._dayHeld=options.reduce((s,o)=>s+o.shares,0);f.dataset.dayOrder=was.join(',');
+  // jack picks which 當沖 buys this sell offsets, in tick order; none ticked: trade time order.
+  $('#sell-options').innerHTML=(buys.length?'<fieldset class="lots buy-picks day-picks"><legend>要沖哪幾筆當沖買進 · 依勾選順序（可不勾）</legend>'+buys.map(b=>'<label class="lot"><input type="checkbox" name="dayPick" value="'+esc(b.id)+'" data-shares="'+b.free+'" '+(was.includes(b.id)?'checked':'')+'><i class="rank" aria-hidden="true"></i><span><b class="qp">'+fmt(b.qty)+' 股 × '+fmt(b.price)+'</b><small>'+(b.time?esc(b.time)+' ':'')+'當沖買進 · 目前可沖 '+fmt(b.free)+' 股</small></span><em></em></label>').join('')+'<p class="hint" id="day-summary"></p></fieldset>':'<p class="hint">這天這檔還沒有當沖買進；之後記的當沖買進會照成交時間自動沖掉。</p>')+'<p class="hint">沒勾就照成交時間先後沖；有勾的只沖勾的，沒沖掉的股數才扣庫存（不用先選庫存）。</p>';}
  else if(sell&&rebuild){const d=formFields(),lend=d.borrow==='sell',options=lend?client.borrowOptions(d):client.sellOptions(d),old=state.trades.find(t=>t.id===d.id),ids=((lend?old?.borrowSources:old?.sources)||'').split(',');f._options=options;if(lend&&old)f.dataset.srcOrder=ids.join(',');
   $('#sell-options').innerHTML=options.length?'<fieldset class="lots"><legend>'+(lend?'從哪幾批庫存借出 · 依勾選順序扣除':'從哪幾批賣出 · 高價優先')+'</legend>'+options.map(o=>'<label class="lot"><input type="checkbox" name="source" value="'+esc(o.value)+'" data-shares="'+o.shares+'" '+(old&&ids.includes(o.value)?'checked':'')+'><span><b class="qp">'+fmt(o.shares)+' 股 × '+fmt(o.price)+'</b><small>'+esc(short(o.date))+' 買 · '+(lend?'可借':'可賣')+'</small></span><em></em></label>').join('')+'<p class="hint">沒動過勾選時，會依高價優先自動取足夠股數。</p></fieldset>':'<p class="hint">成交日期前這個帳戶沒有'+(lend?'可借出的':'可賣')+'庫存。</p>';}
  if(sell&&!f.dataset.lotsTouched)autoPickLots(f);
  const d=formFields(),gross=Number(d.qty)*Number(d.price),fees=Number(d.fee)+Number(d.tax);
  $('#estimate').textContent=money(sell?gross-fees:gross+fees);$('#estimate-label').textContent=sell?'扣費用預估淨收款':'含費用預估支出';
- if(sell&&d.dayTrade){const held=f._dayHeld||0;$('#availability').innerHTML=held?'庫存可扣 <b>'+fmt(held)+' 股</b>（當天沒沖掉的才扣）':'這個帳戶目前沒有庫存，要當天當沖買進沖掉';}
+ if(sell&&d.dayTrade){const held=f._dayHeld||0;$('#availability').innerHTML=held?'庫存可扣 <b>'+fmt(held)+' 股</b>（當天沒沖掉的才扣）':'這個帳戶目前沒有庫存，要當天當沖買進沖掉';
+  const ids=dayPickIds(f),inputs=Array.from(f.querySelectorAll('[name="dayPick"]'));let left=Number(d.qty)||0;
+  inputs.forEach(x=>{const l=x.closest('.lot');l.classList.toggle('picked',x.checked);l.querySelector('.rank').textContent=x.checked&&ids.length>1?ids.indexOf(x.value)+1:'';l.querySelector('em').textContent='';});
+  ids.forEach(id=>{const x=inputs.find(y=>y.value===id);if(!x)return;const use=Math.max(0,Math.min(Number(x.dataset.shares),left));left-=use;x.closest('.lot').querySelector('em').textContent=use?'沖 '+fmt(use)+' 股':'不沖';});
+  const box=$('#day-summary');if(box)box.textContent=ids.length?(left>0?'勾選的沖掉 '+fmt((Number(d.qty)||0)-left)+' 股，其餘 '+fmt(left)+' 股扣庫存並列入買回計畫。':'全部由勾選的當沖買進沖掉。'):'';}
  else if(sell){const options=f._options||[],total=options.reduce((s,o)=>s+o.shares,0),cost=options.reduce((s,o)=>s+o.shares*o.price,0),picked=Array.from(f.querySelectorAll('[name="source"]:checked')).reduce((s,x)=>s+Number(x.dataset.shares),0);
   $('#availability').innerHTML=total?(d.borrow==='sell'?'可借 <b>':'可賣 <b>')+fmt(total)+' 股</b> · 均價 '+fmt(Math.round(cost/total*100)/100)+(picked<Number(d.qty)?' · <span class="warn">已勾選只夠 '+fmt(picked)+' 股</span>':''):(d.borrow==='sell'?'這個帳戶沒有可借出的庫存':'這個帳戶沒有可賣庫存');
   let left=Number(d.qty);const order=sourceIds(f),inputs=Array.from(f.querySelectorAll('#sell-options [name="source"]'));inputs.forEach(x=>{x.closest('.lot').querySelector('em').textContent='';});
@@ -520,7 +525,9 @@ async function submitNativePassword(form){
 
 
 
-function formFields(){const f=$('#trade-form'),fields=Object.fromEntries(new FormData(f));fields.id=f.dataset.editId;const costs=client.costs(fields);fields.fee=fields.fee===''?costs.fee:Number(fields.fee);fields.tax=fields.tax===''?costs.tax:Number(fields.tax);fields.sources=sourceIds(f).join(',');fields.dayTrade=fields.borrow==='day'||fields.buyKind==='day'?'1':'';if(fields.borrow==='day')fields.borrow='';fields.rebuyIds=fields.buyKind==='rebuy'?pickedIds(f,'rebuyPick'):'';fields.cycle=fields.buyKind==='cycle'?pickedIds(f,'cyclePick'):'';delete fields.rebuyPick;delete fields.cyclePick;delete fields.pickOrder;delete fields.buyKind;return fields;}
+function formFields(){const f=$('#trade-form'),fields=Object.fromEntries(new FormData(f));fields.id=f.dataset.editId;const costs=client.costs(fields);fields.fee=fields.fee===''?costs.fee:Number(fields.fee);fields.tax=fields.tax===''?costs.tax:Number(fields.tax);fields.sources=sourceIds(f).join(',');fields.dayTrade=fields.borrow==='day'||fields.buyKind==='day'?'1':'';if(fields.borrow==='day'){fields.borrow='';fields.dayPicks=dayPickIds(f).join(',');}delete fields.dayPick;fields.rebuyIds=fields.buyKind==='rebuy'?pickedIds(f,'rebuyPick'):'';fields.cycle=fields.buyKind==='cycle'?pickedIds(f,'cyclePick'):'';delete fields.rebuyPick;delete fields.cyclePick;delete fields.pickOrder;delete fields.buyKind;return fields;}
+// 當沖 buys ticked on a day-trade sell, in tick order.
+function dayPickIds(f){const on=Array.from(f.querySelectorAll('[name="dayPick"]:checked')).map(x=>x.value),order=String(f.dataset.dayOrder||'').split(',').filter(id=>on.includes(id));return order.concat(on.filter(id=>!order.includes(id)));}
 function pickedIds(f,name){const on=Array.from(f.querySelectorAll('[name="'+name+'"]:checked')).map(x=>x.value),order=String(f.elements.pickOrder?.value||'').split(',').filter(id=>on.includes(id));return order.concat(on.filter(id=>!order.includes(id))).join(',');}
 // Lots a sell takes from. A borrow sell lends from them in the order they were ticked (untouched: highest price first, the list order).
 function sourceIds(f){const on=Array.from(f.querySelectorAll('[name="source"]:checked')).map(x=>x.value);if(f.elements.borrow?.value!=='sell')return on;const order=String(f.dataset.srcOrder||'').split(',').filter(id=>on.includes(id));return order.concat(on.filter(id=>!order.includes(id)));}
@@ -634,6 +641,7 @@ document.addEventListener('change',e=>{if(e.target.id==='c-account')updateCashHi
  // Picks update in place (order, shares taken); account or stock changes reload the targets.
  if(['rebuyPick','cyclePick'].includes(e.target.name)){const o=f.elements.pickOrder,ids=o.value.split(',').filter(id=>id&&id!==e.target.value);if(e.target.checked)ids.push(e.target.value);o.value=ids.join(',');}
  if(['rebuyPick','cyclePick'].includes(e.target.name)){syncPicks(f);return updateEstimate();}
+ if(e.target.name==='dayPick'){const ids=dayPickIds(f).filter(id=>id!==e.target.value);if(e.target.checked)ids.push(e.target.value);f.dataset.dayOrder=ids.join(',');return updateEstimate();}
  if(['f-account','f-stock'].includes(e.target.id)&&['rebuy','cycle'].includes(f.elements.buyKind.value))return form('buy',e.target.id==='f-stock'?e.target.value:'','',{...formSnapshot(f),qty:'',price:''});
  if(e.target.name==='source'){const ids=sourceIds(f).filter(id=>id!==e.target.value);if(e.target.checked)ids.push(e.target.value);f.dataset.srcOrder=ids.join(',');f.dataset.lotsTouched='1';}
  if(e.target.id==='f-account'&&f.elements.type.value==='sell'&&!f.dataset.editId)return form('sell','','',{...formSnapshot(f),account:e.target.value});

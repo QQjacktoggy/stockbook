@@ -711,20 +711,24 @@ function recomputeLotsMatchesAndRebuy() {
     (tx.transactionType === "BUY" ? group.buys : group.sells).push(tx);
     dayTradeGroups.set(dayTradeKey(tx), group);
   }
+  // A sell with ticked day-trade buys (dayTradeBuyIds) offsets only those, in tick order, and goes first; the rest of its shares
+  // go to normal matching. Sells without ticks offset the remaining day-trade buys in time order.
   for (const group of dayTradeGroups.values()) {
-    const buys = group.buys.sort(sortDayTradeOrder).map((buy) => lotBySource.get(buy.id)).filter(Boolean);
-    let index = 0;
-    for (const sell of group.sells.sort(sortDayTradeOrder)) {
+    const buys = group.buys.sort(sortDayTradeOrder);
+    const lotOf = new Map(buys.map((buy) => [buy.id, lotBySource.get(buy.id)]).filter(([, lot]) => lot));
+    const timeOrder = [...lotOf.values()];
+    const picked = (sell) => parseLinkedBuyIds(sell.dayTradeBuyIds).map((id) => lotOf.get(id)).filter(Boolean);
+    const sells = group.sells.sort(sortDayTradeOrder);
+    for (const sell of [...sells.filter((x) => picked(x).length), ...sells.filter((x) => !picked(x).length)]) {
       const sellAmounts = effectiveTransactionAmounts(sell);
       let need = toNumber(sell.shares);
-      while (need > 0 && index < buys.length) {
-        const lot = buys[index];
+      const own = picked(sell);
+      for (const lot of own.length ? [...new Set(own)] : timeOrder) {
+        if (need <= 0) break;
         const take = Math.min(need, lot.remainingShares);
-        if (take > 0) {
-          pushMatch(sell, sellAmounts, lot, take, true);
-          need -= take;
-        }
-        if (lot.remainingShares <= 0) index += 1;
+        if (take <= 0) continue;
+        pushMatch(sell, sellAmounts, lot, take, true);
+        need -= take;
       }
       const offset = toNumber(sell.shares) - need;
       dayTradeOffset.set(sell.id, offset);
