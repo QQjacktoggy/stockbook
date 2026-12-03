@@ -918,3 +918,30 @@ test('當沖 sell rest can become a 借券賣出 lent from own lots (tick order)
  assert.throws(()=>buildOperation(full,who,pid,{kind:'dayTradeToBorrow',id:full.appTransactions.at(-1).id,sources:'demo-buy-a'}),/全部沖掉/);
  assert.throws(()=>buildOperation(base,who,pid,{kind:'dayTradeToBorrow',id:'demo-sell-am',sources:'demo-buy-a'}),/只有當沖賣出/);
 });
+test('當沖 buy recorded after the sells may tick which day-trade sells it offsets (tick order); its rest stays as inventory',()=>{
+ const base=fixture(),save=(r,o)=>buildOperation(r,who,pid,{kind:'upsertTransaction',fields:fields({dayTrade:'1',fee:0,tax:0,...o})});
+ let raw=save(base,{type:'sell',time:'09:00',qty:100,price:105});const a=raw.appTransactions.at(-1);
+ raw=save(raw,{type:'sell',time:'09:10',qty:100,price:103});const b=raw.appTransactions.at(-1);
+ assert.deepEqual(dayTradeOptions(raw,who,pid,{type:'buy',account:'review-a',code:'sec-0050',date:taipeiToday()}).map(o=>[o.id,o.free]),[[a.id,100],[b.id,100]]);
+ // Untouched: time order, so the first sell is offset.
+ const plain=save(raw,{type:'buy',time:'09:30',qty:100,price:100});
+ assert.ok(projectLedger(plain,who,pid).matches[a.id].every(x=>x.dayTrade));
+ // Ticked the second sell, buying 150: that sell is offset, the first matches inventory, the extra 50 stay as inventory.
+ const ticked=save(raw,{type:'buy',time:'09:30',qty:150,price:100,dayPicks:b.id}),buy=ticked.appTransactions.at(-1);
+ assert.equal(buy.dayTradeSellIds,b.id);
+ const m=projectLedger(ticked,who,pid);
+ assert.deepEqual(m.matches[b.id].map(x=>[x.qty,x.price,x.dayTrade]),[[100,100,true]]);
+ assert.ok(m.matches[a.id].every(x=>!x.dayTrade),'the unticked sell is not offset by a buy that has ticks');
+ assert.deepEqual(m.lots.filter(l=>l.buyTx===buy.id).map(l=>l.qty),[50]);
+ assert.equal(m.trades.find(t=>t.id===buy.id).dayPicks,b.id);
+ assert.deepEqual(dayTradeOptions(ticked,who,pid,{type:'buy',id:buy.id,account:'review-a',code:'sec-0050',date:taipeiToday()}).map(o=>[o.id,o.free]),[[a.id,100],[b.id,100]],'this buy\'s own offset counts as free while editing it');
+ // Editing the buy's ticks re-offsets; a normal sell cannot be ticked.
+ const re=buildOperation(ticked,who,pid,{kind:'upsertTransaction',id:buy.id,fields:fields({type:'buy',time:'09:30',qty:150,price:100,fee:0,tax:0,dayPicks:a.id+','+b.id})});
+ assert.deepEqual([a.id,b.id].map(id=>projectLedger(re,who,pid).matches[id].filter(x=>x.dayTrade).reduce((n,x)=>n+x.qty,0)),[100,50]);
+ assert.throws(()=>save(raw,{type:'buy',qty:10,price:100,dayPicks:'demo-sell-am'}),/當沖賣出/);
+ // A sell with its own ticks keeps them: a buy ticking it does not add to it.
+ let r3=save(base,{type:'buy',time:'09:00',qty:100,price:100});const own=r3.appTransactions.at(-1);
+ r3=save(r3,{type:'sell',time:'09:10',qty:50,price:103,dayPicks:own.id});const s3=r3.appTransactions.at(-1);
+ r3=save(r3,{type:'buy',time:'09:20',qty:100,price:99,dayPicks:s3.id});
+ assert.deepEqual(projectLedger(r3,who,pid).matches[s3.id].map(x=>[x.qty,x.price]),[[50,100]]);
+});
