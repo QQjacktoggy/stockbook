@@ -52,6 +52,7 @@ h1,h2,h3,p{margin:0}h1{font-family:var(--serif);font-size:22px;font-weight:600;l
 .task{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:transparent;min-height:52px;padding:6px 8px 6px 0;border-top:1px solid #efdfc2}
 .task:first-of-type{border-top:0}
 .task strong{display:block;font-size:15px;color:#5b3a04}.task small{display:block;color:#7a5512;font-size:12px}.task>svg{margin-left:auto;width:18px;color:var(--amber)}
+.task.day-zone{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:6px 10px 6px 14px;margin:12px 0 4px}.task.day-zone strong{color:var(--ink)}.task.day-zone small{color:var(--muted)}.task.day-zone>svg{color:var(--accent)}
 .quick{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .quick button{min-height:52px;border-radius:10px;display:flex;align-items:center;justify-content:center;gap:8px;font-size:16px;font-weight:700}
 .buy-button{background:var(--up);color:#fff}.sell-button{background:var(--surface);color:var(--down);box-shadow:inset 0 0 0 1.5px var(--down)}
@@ -61,7 +62,7 @@ h1,h2,h3,p{margin:0}h1{font-family:var(--serif);font-size:22px;font-weight:600;l
 .trade-row,.stock-row{display:flex;align-items:center;text-align:left;gap:11px;background:var(--surface);width:100%;padding:11px 14px;min-height:64px;border-bottom:1px solid var(--line)}
 .trade-row:last-child,.stock-row:last-child{border-bottom:0}
 .trade-icon{width:30px;height:30px;flex:0 0 30px;display:grid;place-items:center;font-size:13px;font-weight:700;border-radius:8px}
-.trade-icon.buy{background:var(--up-soft);color:var(--up)}.trade-icon.sell{background:var(--down-soft);color:var(--down)}
+.trade-icon.buy{background:var(--up-soft);color:var(--up)}.trade-icon.sell{background:var(--down-soft);color:var(--down)}.trade-icon.day{font-size:11px;letter-spacing:-.5px}
 .trade-main{min-width:0;flex:1}.trade-main strong{font-size:15px;font-weight:650;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .code{color:var(--muted);font-size:12px;margin-left:6px;font-weight:450}
 .trade-main small{color:var(--muted);font-size:12px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -137,7 +138,7 @@ h1,h2,h3,p{margin:0}h1{font-family:var(--serif);font-size:22px;font-weight:600;l
 .sticky-submit{position:sticky;bottom:0;padding:12px 0 8px;background:var(--bg);z-index:4}
 .error{font-size:13px;color:#8f241c;background:var(--up-soft);padding:10px 12px;border-radius:8px;margin-bottom:10px}
 .details{border-top:1px solid var(--line);padding-top:12px;margin:4px 0 8px}.details summary{font-size:14px;color:#5a5148;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:6px}
-.detail-lead{display:flex;align-items:center;gap:12px;padding:2px 0 16px}.detail-lead .trade-icon{width:44px;height:44px;flex-basis:44px;font-size:16px;border-radius:12px}
+.detail-lead{display:flex;align-items:center;gap:12px;padding:2px 0 16px}.detail-lead .trade-icon{width:44px;height:44px;flex-basis:44px;font-size:16px;border-radius:12px}.detail-lead .trade-icon.day{font-size:14px}
 .detail-lead strong{font-family:var(--serif);font-size:19px;font-weight:600;display:block}.detail-lead small{font-size:13px;color:var(--muted)}
 .definition{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:0 15px;margin:0 0 14px}
 .definition>div{display:flex;justify-content:space-between;align-items:start;gap:20px;padding:12px 0;border-bottom:1px solid var(--line);font-size:14px}
