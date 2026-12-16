@@ -188,9 +188,49 @@ button.lot{font:inherit;color:inherit;cursor:pointer}button.lot svg{width:18px;h
 .big-detail.qp-big{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;font-size:32px;letter-spacing:-.3px}
 .big-detail.qp-big i{font-style:normal;font-family:-apple-system,BlinkMacSystemFont,"Noto Sans CJK TC","Microsoft JhengHei",sans-serif;font-size:15px;font-weight:500;color:var(--muted);margin:0 4px}
 .big-detail.qp-big .hint{flex-basis:100%;margin-top:0;font-weight:400;letter-spacing:0}
+.live-bar{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px}
+.live-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.live-status{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:var(--ink)}
+.live-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:0 0 auto}
+.live-dot.on{background:#147a43;box-shadow:0 0 0 3px var(--down-soft)}
+.live-dot.busy{background:var(--amber-bar)}
+.live-price{font-size:13px;color:var(--muted);margin-top:4px}
+.live-price b{color:var(--ink);font-size:15px}
+.live-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.live-actions button{min-height:42px;padding:8px 10px;font-size:13px}
+.cost-strip{margin-top:0;margin-bottom:12px}
+.sim-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px;margin:14px 0}
+.sim-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sim-head h3{font-family:var(--serif);font-size:17px;font-weight:600}
+.sim-head .link{min-height:36px;font-size:13px}
+.sim-readout{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:8px 0 6px}
+.sim-readout strong{font-size:21px;font-weight:700}
+.sim-readout span{font-size:14px;color:var(--muted);font-weight:600}
+.sim-slider{width:100%;height:36px;margin:2px 0;accent-color:var(--accent);cursor:pointer;background:transparent}
+.sim-slider::-webkit-slider-thumb{width:24px;height:24px;border-radius:50%;cursor:pointer}
+.sim-slider::-moz-range-thumb{width:24px;height:24px;border-radius:50%;cursor:pointer}
+.sim-scale{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:10px}
+.sim-chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.sim-chips .chip{flex:1 1 auto;min-height:34px;padding:0 8px;text-align:center;font-size:12px}
+.sim-mode{margin-bottom:12px}
+.sim-mode button{font-size:13px;min-height:38px}
+.sim-diff-hero{background:var(--mute-bg);border-radius:10px;padding:12px 14px;margin-bottom:10px}
+.sim-diff-hero.lead-active{background:var(--up-soft)}
+.sim-diff-hero.lead-passive{background:var(--down-soft)}
+.sim-diff-hero small{display:block;font-size:12px;color:var(--muted)}
+.sim-diff-hero b{display:block;font-size:21px;font-weight:700;margin:2px 0}
+.sim-diff-hero span{display:block;font-size:13px;color:var(--ink)}
+.sim-compare{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.sim-col{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0}
+.sim-col h4{margin:0 0 6px;font-size:13px;font-weight:700;color:var(--muted)}
+.sim-col .sim-val{font-size:16px;font-weight:700;color:var(--ink);display:block;margin-bottom:6px;overflow-wrap:anywhere}
+.sim-col dl{margin:0;display:flex;flex-direction:column;gap:4px}
+.sim-col dl>div{display:flex;justify-content:space-between;gap:6px;font-size:12px}
+.sim-col dt{color:var(--muted)}
+.sim-col dd{margin:0;font-weight:600;text-align:right}
 </style>
 <!-- Fetch every script at once instead of one import level at a time; Firebase is fetched while the app's own files load. -->
-<link rel="modulepreload" href="./app-b.js"><link rel="modulepreload" href="./cloud-client.js"><link rel="modulepreload" href="./model.js"><link rel="modulepreload" href="./legacy-engine.js"><link rel="modulepreload" href="./native-auth.js"><link rel="modulepreload" href="./drive-import.js"><link rel="modulepreload" href="./quotes.js">
+<link rel="modulepreload" href="./app-b.js"><link rel="modulepreload" href="./cloud-client.js"><link rel="modulepreload" href="./model.js"><link rel="modulepreload" href="./legacy-engine.js"><link rel="modulepreload" href="./native-auth.js"><link rel="modulepreload" href="./drive-import.js"><link rel="modulepreload" href="./quotes.js"><link rel="modulepreload" href="./benchmark-sim.js">
 <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js" crossorigin><link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js" crossorigin><link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-lite.js" crossorigin>
 <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin><link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin><link rel="preconnect" href="https://securetoken.googleapis.com" crossorigin>
 <script src="./firebase-config.js"></script></head>

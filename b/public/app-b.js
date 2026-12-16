@@ -2,6 +2,7 @@ import {createLedgerClient,errorText,cachedLedgerView} from './cloud-client.js';
 import {taipeiToday} from './model.js';
 import {fetchQuote,benchmarkFor} from './quotes.js';
 import {parseFolderId,defaultKeyword,latestByAccount,decodeCsv} from './drive-import.js';
+import {applyLiveBenchmarkQuotes,benchmarkQuoteTargetIds,simulate0050Scenario} from './benchmark-sim.js';
 
 (function(){
 'use strict';
@@ -28,7 +29,7 @@ external:'<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1
 logout:'<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 17l5-5-5-5M15 12H3"/>'
 };
 function icon(name){return '<svg viewBox="0 0 24 24" aria-hidden="true">'+(paths[name]||paths.book)+'</svg>';}
-const $=s=>document.querySelector(s), fmt=n=>new Intl.NumberFormat('zh-TW',{maximumFractionDigits:2}).format(n);
+const $=s=>document.querySelector(s), fmt=n=>new Intl.NumberFormat('zh-TW',{maximumFractionDigits:2}).format(n), fmt2=n=>new Intl.NumberFormat('zh-TW',{minimumFractionDigits:2,maximumFractionDigits:2}).format(n);
 // Shares and trade prices are what gets read first, so they get the large type; amounts and market value sit in the small grey line.
 const qtyBig=n=>'<b class="qty">'+fmt(n)+'<i>股</i></b>',pxBig=(p,label='×')=>'<span class="px"><i>'+label+'</i>'+fmt(p)+'</span>';
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;");
@@ -40,6 +41,14 @@ const pct=(a,b)=>b?(a>=0?'+':'−')+Math.abs(a/b*100).toFixed(1)+'%':'';
 const tone=n=>n>0?'up':n<0?'down':'';
 let noLedger=false,lastNamespace='',returnForm=null,client=null,state=null,stocks={},accounts=[{id:'all',name:'全部帳戶',full:'所有券商帳戶'}];
 let reportTab='overview',page='home',period='7',tradeType='all',query='',composing=false,inventoryTab='held',rebuyCode='',reconTab='open',lastFocus=null,toastTimer,loading=false,authError='',identity=null,authEpoch=0;
+let liveQuotes={},liveQuotesMeta={status:'idle',fetchedAt:'',updatedCount:0,failedSymbols:[],error:'',scopeKey:''},liveFetchToken=0,liveSaveBusy=false,simChangePct=0,simMode='conservative',activeLiveBenchmark=null;
+function resetLiveBenchmarkState(keepQuotes=false){
+ liveFetchToken++;
+ if(!keepQuotes)liveQuotes={};
+ liveQuotesMeta={status:keepQuotes&&Object.keys(liveQuotes).length?'ready':'idle',fetchedAt:keepQuotes?liveQuotesMeta.fetchedAt:'',updatedCount:keepQuotes?Object.keys(liveQuotes).length:0,failedSymbols:[],error:'',scopeKey:''};
+ activeLiveBenchmark=null;
+ simChangePct=0;
+}
 function selected(list){return list.filter(x=>state.account==='all'||x.account===state.account);}
 function totals(){let cash=Object.entries(state.cash).filter(([k])=>state.account==='all'||k===state.account).reduce((s,[,v])=>s+v,0),value=0,cost=0,pnl=0,missing=0,lev=0;for(const l of selected(state.lots)){const price=stocks[l.code]?.price,v=price==null?l.basis:l.qty*price;value+=v;if(leveraged(l.code))lev+=v;if(price==null)missing++;else{cost+=l.basis;pnl+=v-l.basis;}}const base=value-lev,total=cash+value,exposed=base+2*lev;return {cash,value,cost,pnl,total,missing,base,lev,exposed,exposure:total>0?exposed/total:null};}
 // 曝險 (jack): 0050 類 counts once, 正2 類 (leveraged 2x ETFs such as 00631L) counts twice.
@@ -368,20 +377,245 @@ function lineChart(rows,keys){
 function bars(rows){if(!rows.length)return '<div class="empty">這段期間沒有已實現損益</div>';const top=Math.max(...rows.map(r=>Math.abs(r.net)),1);return '<div class="bars">'+rows.map(r=>'<div class="bar"><span>'+esc(r.period.length>7?short(r.period):r.period)+'</span><i class="'+(r.net<0?'neg':'')+'" style="width:'+Math.max(2,Math.abs(r.net)/top*100).toFixed(1)+'%"></i><b class="'+tone(r.net)+'">'+signed(Math.round(r.net))+'</b></div>').join('')+'</div>';}
 function defs(rows){return '<dl class="definition">'+rows.map(([k,v])=>'<div><dt>'+k+'</dt><dd>'+v+'</dd></div>').join('')+'</dl>';}
 function strip(a,b){return '<div class="summary-strip report-strip"><div><small>'+a[0]+'</small><b class="'+(a[2]||'')+'">'+a[1]+'</b></div><div><small>'+b[0]+'</small><b class="'+(b[2]||'')+'">'+b[1]+'</b></div></div>';}
-function benchmarkStrip(b){if(!b?.reportPrice)return '<div class="notice">需要 0050 收盤價或成交價，才能換算等值股數。請先更新報價。</div>';return strip(['操作等值股數',fmt(Math.round(b.operationEquivalentShares*100)/100)],['不操作基準股數',fmt(Math.round(b.passiveShares*100)/100)])+defs([['等值／0050 基準比',b.benchmarkRatio==null?'—':b.benchmarkRatio.toFixed(2)+'×'],['超額股數','<span class="'+tone(b.excessShares)+'">'+signed(Math.round(b.excessShares*100)/100)+'</span>'],['超額等值','<span class="'+tone(b.excessValue)+'">'+signed(Math.round(b.excessValue))+'</span>']]);}
+function quoteSourceLabel(s){const t=String(s||'');if(t.startsWith('YAHOO'))return 'Yahoo';if(t.startsWith('TWSE'))return 'TWSE';if(t.startsWith('FINMIND'))return 'FinMind';return t||'市場報價';}
+function formatCostDiff(diff,rate){
+ if(diff==null)return '—';
+ if(Math.abs(diff)<0.005)return '相同';
+ const pctText=rate!=null?'（'+(diff<0?'省 ':'貴 ')+(Math.abs(rate)*100).toFixed(1)+'%）':'';
+ return '<span class="'+(diff<0?'up':'down')+'">'+(diff<0?'低 ':'高 ')+fmt2(Math.abs(diff))+' 元'+pctText+'</span>';
+}
+function savedQuotesFallbackMap(){
+ const out={};
+ for(const [id,s] of Object.entries(stocks||{})){
+  if(Number(s?.price)>0)out[id]={price:Number(s.price),source:s.quoteSource||'',sourceDate:s.sourceDate||'',quoteTime:s.quoteTime||''};
+ }
+ return out;
+}
+function reportScopeKey(benchmark){
+ const ids=benchmarkQuoteTargetIds(benchmark,stocks);
+ return (state?.portfolioId||'')+'|'+(state?.account||'all')+'|'+ids.join(',');
+}
+function ensureReportLiveQuotes(benchmark){
+ if(!benchmark||!client?.user||!state)return;
+ const scopeKey=reportScopeKey(benchmark);
+ if(!scopeKey)return;
+ const age=liveQuotesMeta.fetchedAt?Date.now()-Date.parse(liveQuotesMeta.fetchedAt):Infinity;
+ if(liveQuotesMeta.scopeKey===scopeKey&&(liveQuotesMeta.status==='loading'||(liveQuotesMeta.status==='ready'&&age<60000)))return;
+ if(liveQuotesMeta.scopeKey===scopeKey&&liveQuotesMeta.status==='error'&&age<15000)return;
+ fetchReportLiveQuotes(benchmark,{scopeKey});
+}
+async function fetchReportLiveQuotes(benchmark,{force=false,scopeKey=''}={}){
+ if(!benchmark||!client?.user||!state)return;
+ const ids=benchmarkQuoteTargetIds(benchmark,stocks),nextScope=scopeKey||reportScopeKey(benchmark);
+ if(!ids.length)return;
+ const ticket=++liveFetchToken,whoUid=client.user.uid,pid=state.portfolioId;
+ liveQuotesMeta={...liveQuotesMeta,status:'loading',error:'',failedSymbols:[],scopeKey:nextScope};
+ if(force&&page==='reports'&&(reportTab==='benchmark'||reportTab==='overview'))render();
+ const results=await Promise.all(ids.map(async id=>{
+  const stock=stocks[id];
+  try{const q=await fetchQuote(stock);return {ok:true,id,quote:{...q,securityId:id,yahooSymbol:q.yahooSymbol||stock?.yahooSymbol||''}};}
+  catch(error){return {ok:false,id,symbol:stock?.symbol||id,error:error.message};}
+ }));
+ if(ticket!==liveFetchToken||client?.user?.uid!==whoUid||state?.portfolioId!==pid)return;
+ const nextQuotes={...liveQuotes},failed=[];
+ let updatedCount=0;
+ for(const res of results){
+  if(res.ok){nextQuotes[res.id]=res.quote;updatedCount++;}
+  else failed.push(res.symbol);
+ }
+ liveQuotes=nextQuotes;
+ liveQuotesMeta={
+  status:updatedCount?'ready':'error',
+  fetchedAt:new Date().toISOString(),
+  updatedCount,
+  failedSymbols:failed,
+  error:updatedCount?'':'即時報價抓取失敗，改以帳本基準價顯示',
+  scopeKey:nextScope
+ };
+ if(page==='reports'&&(reportTab==='benchmark'||reportTab==='overview'))render();
+}
+async function saveReportLiveQuotes(button){
+ if(liveSaveBusy)return;
+ const r=client.report(state.account);
+ if(r.empty)return toast(r.empty);
+ const ids=benchmarkQuoteTargetIds(r.model.benchmark,stocks);
+ if(!ids.length)return toast('找不到可更新的基準與持股標的');
+ liveSaveBusy=true;
+ if(button){button.disabled=true;button.textContent='正在抓取並存檔…';}
+ try{
+  const results=await Promise.all(ids.map(async id=>{
+   const stock=stocks[id];
+   try{const q=await fetchQuote(stock);return {ok:true,id,quote:{securityId:id,...q}};}
+   catch(error){return {ok:false,symbol:stock?.symbol||id,error:error.message};}
+  }));
+  const ok=results.filter(x=>x.ok),failed=results.filter(x=>!x.ok);
+  if(!ok.length)throw new Error('即時報價抓取失敗：'+(failed[0]?failed[0].symbol+' '+failed[0].error:'沒有回應'));
+  const nextQuotes={...liveQuotes};
+  for(const item of ok)nextQuotes[item.id]=item.quote;
+  liveQuotes=nextQuotes;
+  liveQuotesMeta={status:'ready',fetchedAt:new Date().toISOString(),updatedCount:ok.length,failedSymbols:failed.map(f=>f.symbol),error:'',scopeKey:reportScopeKey(r.model.benchmark)};
+  setState(await client.commit({kind:'updateQuotes',quotes:ok.map(item=>item.quote)}));
+  render();
+  toast('已將 '+ok.length+' 檔即時報價存回帳本'+(failed.length?'，'+failed.map(f=>f.symbol).join('、')+' 失敗':''));
+ }finally{
+  liveSaveBusy=false;
+  if(button?.isConnected){button.disabled=false;button.textContent='更新報價並存檔';}
+ }
+}
+function benchmarkStrip(b){
+ if(!b?.reportPrice)return '<div class="notice">需要 0050 收盤價或成交價，才能換算等值股數。請先更新報價。</div>';
+ const activeAvg=b.activeAverageCost!=null?fmt2(b.activeAverageCost):'—';
+ const passiveAvg=b.passiveAverageCost!=null?fmt2(b.passiveAverageCost):'—';
+ const costTone=b.averageCostDiff==null||Math.abs(b.averageCostDiff)<0.005?'':b.averageCostDiff<0?'up':'down';
+ return strip(['操作等值股數',fmt(Math.round(b.operationEquivalentShares*100)/100)],['不操作基準股數',fmt(Math.round(b.passiveShares*100)/100)])
+ +'<div class="summary-strip report-strip cost-strip"><div><small>我操作平均成本</small><b class="'+costTone+'">'+activeAvg+'</b></div><div><small>不操作平均成本</small><b>'+passiveAvg+'</b></div></div>'
+ +defs([
+  ['平均成本差',formatCostDiff(b.averageCostDiff,b.averageCostDiffRate)],
+  ['等值／0050 基準比',b.benchmarkRatio==null?'—':b.benchmarkRatio.toFixed(2)+'×'],
+  ['超額股數','<span class="'+tone(b.excessShares)+'">'+signed(Math.round(b.excessShares*100)/100)+'</span>'],
+  ['超額等值','<span class="'+tone(b.excessValue)+'">'+signed(Math.round(b.excessValue))+'</span>']
+ ])
+ +(b.netContribution<=0&&b.passiveShares>0?'<p class="hint" style="margin:-6px 0 12px">累計出金已大於或等於入金，平均成本以 — 表示。</p>':'');
+}
+function renderLiveBar(liveB){
+ if(!liveB)return '';
+ const busy=liveQuotesMeta.status==='loading',isLive=!!liveB.isLiveComparison;
+ const dotClass=busy?'busy':isLive?'on':'';
+ const badge=busy?'抓取即時報價中…':isLive?'即時比對':'帳本基準價';
+ const sourceText=liveB.isLiveComparison?quoteSourceLabel(liveB.reportPriceSource):liveB.reportPriceSource;
+ const timeText=liveB.liveQuoteTime?stamp(liveB.liveQuoteTime):(liveQuotesMeta.fetchedAt?stamp(liveQuotesMeta.fetchedAt):'');
+ const warn=liveQuotesMeta.failedSymbols?.length?'部分失敗（'+liveQuotesMeta.failedSymbols.join('、')+'）':liveQuotesMeta.error||'';
+ return '<section class="live-bar" aria-label="即時比對狀態">'
+ +'<div class="live-head"><span class="live-status"><i class="live-dot '+dotClass+'" aria-hidden="true"></i>'+esc(badge)+'</span>'
+ +(timeText?'<small class="quiet">'+esc(timeText)+'</small>':'')+'</div>'
+ +'<p class="live-price">'+(liveB.reportPrice?esc(liveB.symbol||'0050')+' 目前 <b>'+fmt2(liveB.reportPrice)+'</b> · '+esc(sourceText):'尚無 0050 基準價')
+ +(isLive?' · 僅即時試算，不會自動寫入帳本':'')+'</p>'
+ +(warn?'<p class="hint" style="color:var(--amber);margin-top:4px">'+esc(warn)+'</p>':'')
+ +'<div class="live-actions"><button type="button" class="secondary" data-live-benchmark-refresh'+(busy?' disabled':'')+'>'+(busy?'抓取中…':'重新即時比對')+'</button>'
+ +'<button type="button" class="primary" data-live-benchmark-save'+(liveSaveBusy?' disabled':'')+'>'+(liveSaveBusy?'正在抓取並存檔…':'更新報價並存檔')+'</button></div>'
+ +'</section>';
+}
+const SIM_PRESETS=[-30,-20,-10,0,10,20,30];
+function simHeadline(sim){
+ const p=Math.round(sim.changePct);
+ const delta=p===0?'目前現價（0%）':(p>0?'0050 漲 +'+p+'%':'0050 跌 −'+Math.abs(p)+'%');
+ return {delta,priceText:'模擬價 '+fmt2(sim.simulatedPrice)+' 元',deltaTone:p>0?'up':p<0?'down':''};
+}
+function formatBreakeven(sim){
+ if(!(sim.basePrice>0)||!(sim.passiveShares>0))return '—';
+ if(sim.breakeven){
+  const pctNum=sim.breakeven.changePct;
+  if(Math.abs(pctNum)<0.05)return '目前現價即打平（約 '+fmt2(sim.breakeven.price)+' 元）';
+  const dir=pctNum>0?'漲 +':'跌 −';
+  const who=sim.breakeven.slope>0?'（高於此價我操作領先）':'（低於此價我操作領先）';
+  return '0050 '+dir+Math.abs(pctNum).toFixed(1)+'%（約 '+fmt2(sim.breakeven.price)+' 元）'+who;
+ }
+ if(Math.abs(sim.diffValue)<1)return '兩者幾乎打平';
+ return sim.diffValue>0?'在此試算區間內，我操作持續領先':'在此試算區間內，不操作持續領先';
+}
+function renderBenchmarkSimOutput(sim){
+ const leadClass=Math.abs(sim.diffValue)<1?'':sim.diffValue>0?'lead-active':'lead-passive';
+ const leadLabel=Math.abs(sim.diffValue)<1?'兩者幾乎相同':sim.diffValue>0?'我操作領先':'不操作領先';
+ const diffRet=sim.diffReturnRate==null?'—':'<span class="'+tone(sim.diffReturnRate)+'">'+(sim.diffReturnRate>0?'+':sim.diffReturnRate<0?'−':'')+Math.abs(sim.diffReturnRate*100).toFixed(1)+'%</span>';
+ const activeRet=sim.activeReturnRate==null?'':('（'+pct(sim.activePnl,sim.netContribution)+'）');
+ const passiveRet=sim.passiveReturnRate==null?'':('（'+pct(sim.passivePnl,sim.netContribution)+'）');
+ const b=sim.breakdown;
+ const modeHint=sim.mode==='equity_linked'
+  ?'連動模式：0050 1×、正2 2×、其他股票/股ETF 1×；債券與現金維持不變。'
+  :'保守模式：只連動 0050（1×）與正2（2×）；其他持股與現金維持不變。';
+ const levNote=b.lev2xValue?' 正2 以線性 2× 估算，未計長期波動耗損。':'';
+ return '<div class="sim-diff-hero '+leadClass+'">'
+ +'<small>兩者資產差異（我操作 − 不操作）</small>'
+ +'<b class="'+tone(sim.diffValue)+'">'+signed(Math.round(sim.diffValue))+' 元（'+leadLabel+'）</b>'
+ +'<span>超額 '+signed(Math.round(sim.diffShares*100)/100)+' 股 0050</span>'
+ +'</div>'
+ +'<div class="sim-compare">'
+ +'<div class="sim-col"><h4>我操作</h4><span class="sim-val">'+money(sim.activeValue)+'</span><dl>'
+ +'<div><dt>模擬損益</dt><dd class="'+tone(sim.activePnl)+'">'+signed(Math.round(sim.activePnl))+esc(activeRet)+'</dd></div>'
+ +'<div><dt>等值股數</dt><dd>'+fmt(Math.round(sim.activeEquivalentShares*100)/100)+' 股</dd></div>'
+ +'<div><dt>平均成本</dt><dd>'+(sim.activeAverageCost!=null?fmt2(sim.activeAverageCost):'—')+'</dd></div>'
+ +'</dl></div>'
+ +'<div class="sim-col"><h4>不操作 0050</h4><span class="sim-val">'+money(sim.passiveValue)+'</span><dl>'
+ +'<div><dt>模擬損益</dt><dd class="'+tone(sim.passivePnl)+'">'+signed(Math.round(sim.passivePnl))+esc(passiveRet)+'</dd></div>'
+ +'<div><dt>基準股數</dt><dd>'+fmt(Math.round(sim.passiveShares*100)/100)+' 股</dd></div>'
+ +'<div><dt>平均成本</dt><dd>'+(sim.passiveAverageCost!=null?fmt2(sim.passiveAverageCost):'—')+'</dd></div>'
+ +'</dl></div>'
+ +'</div>'
+ +defs([
+  ['平均成本差',formatCostDiff(sim.diffAverageCost,sim.diffAverageCostRate)],
+  ['報酬率差',diffRet],
+  ['兩者打平點',esc(formatBreakeven(sim))]
+ ])
+ +'<p class="hint" style="margin:6px 0 0">'+esc(modeHint+levNote)+'</p>';
+}
+function renderBenchmarkSimulator(liveB){
+ if(!liveB?.reportPrice)return '';
+ const sim=simulate0050Scenario(liveB,simChangePct,simMode),head=simHeadline(sim);
+ return '<section class="sim-card" id="benchmark-sim-card" aria-label="0050 漲跌情境試算">'
+ +'<div class="sim-head"><h3>0050 漲跌情境試算</h3><button type="button" class="link" data-sim-reset>歸零</button></div>'
+ +'<div class="sim-readout"><strong id="sim-delta-label" class="'+head.deltaTone+'">'+esc(head.delta)+'</strong><span id="sim-price-label">'+esc(head.priceText)+'</span></div>'
+ +'<input id="sim-range" class="sim-slider" type="range" min="-50" max="50" step="1" value="'+Math.round(simChangePct)+'" aria-label="模擬 0050 漲跌幅">'
+ +'<div class="sim-scale" aria-hidden="true"><span>−50%</span><span>−25%</span><span>0%</span><span>+25%</span><span>+50%</span></div>'
+ +'<div class="sim-chips" role="group" aria-label="快速漲跌幅">'
+ +SIM_PRESETS.map(p=>'<button type="button" class="chip '+(Math.round(simChangePct)===p?'active':'')+'" data-sim-pct="'+p+'" aria-pressed="'+(Math.round(simChangePct)===p)+'">'+(p>0?'+'+p+'%':p<0?'−'+Math.abs(p)+'%':'0%')+'</button>').join('')
+ +'</div>'
+ +'<div class="tabs sim-mode" role="group" aria-label="其他持股連動模式">'
+ +'<button type="button" class="'+(simMode==='conservative'?'active':'')+'" data-sim-mode="conservative" aria-pressed="'+(simMode==='conservative')+'">保守（0050／正2）</button>'
+ +'<button type="button" class="'+(simMode==='equity_linked'?'active':'')+'" data-sim-mode="equity_linked" aria-pressed="'+(simMode==='equity_linked')+'">連動（股票 1×，債券固定）</button>'
+ +'</div>'
+ +'<div id="benchmark-sim-output">'+renderBenchmarkSimOutput(sim)+'</div>'
+ +'</section>';
+}
+function updateBenchmarkSim(){
+ if(!activeLiveBenchmark?.reportPrice)return;
+ const sim=simulate0050Scenario(activeLiveBenchmark,simChangePct,simMode),head=simHeadline(sim);
+ const delta=$('#sim-delta-label'),price=$('#sim-price-label'),range=$('#sim-range'),out=$('#benchmark-sim-output');
+ if(delta){delta.textContent=head.delta;delta.className=head.deltaTone;}
+ if(price)price.textContent=head.priceText;
+ if(range&&Number(range.value)!==Math.round(simChangePct))range.value=String(Math.round(simChangePct));
+ document.querySelectorAll('[data-sim-pct]').forEach(btn=>{
+  const on=Number(btn.dataset.simPct)===Math.round(simChangePct);
+  btn.classList.toggle('active',on);btn.setAttribute('aria-pressed',String(on));
+ });
+ document.querySelectorAll('[data-sim-mode]').forEach(btn=>{
+  const on=btn.dataset.simMode===simMode;
+  btn.classList.toggle('active',on);btn.setAttribute('aria-pressed',String(on));
+ });
+ if(out)out.innerHTML=renderBenchmarkSimOutput(sim);
+}
 function reportsPage(){
  const r=client.report(state.account),missing=client.missingBenchmarks(state.account);
  const head='<div class="page-head"><h1>報表</h1><button class="link" data-page="more">返回更多</button></div><p class="hint" style="margin-top:-6px">'+esc(scopeLabel())+(r.model?' · 報告日 '+esc(slash(r.model.reportDate)):'')+'</p>'
  +(missing.length?'<div class="alert" style="margin-bottom:14px">有 '+missing.length+' 筆入出金缺 0050 基準價，基準比較會不準。<button class="link" data-backfill>補齊基準價</button></div>':'')
  +'<div class="tabs grid3" role="tablist">'+REPORT_TABS.map(([id,n])=>'<button class="'+(reportTab===id?'active':'')+'" data-report-tab="'+id+'" aria-pressed="'+(reportTab===id)+'">'+n+'</button>').join('')+'</div>';
  const actions='<div class="cash-row report-actions"><button data-export-pdf>匯出 PDF</button><button data-export-xls>匯出 Excel</button><button data-email-report>Email 摘要</button></div>';
- if(r.empty)return head+'<div class="empty">目前沒有足夠資料產生報表：'+esc(r.empty)+'</div>';
- const {model:m,quality:q,inventory:inv,cashflow:c,insights}=r,b=m.benchmark;let body='';
+ if(r.empty){activeLiveBenchmark=null;return head+'<div class="empty">目前沒有足夠資料產生報表：'+esc(r.empty)+'</div>';}
+ const {model:m,quality:q,inventory:inv,cashflow:c,insights}=r,b=m.benchmark;
+ let liveB=b;
+ if(reportTab==='benchmark'||reportTab==='overview'){
+  ensureReportLiveQuotes(b);
+  liveB=applyLiveBenchmarkQuotes(b,liveQuotes,{fallbackQuotesById:savedQuotesFallbackMap()})||b;
+  activeLiveBenchmark=liveB;
+ }else{
+  activeLiveBenchmark=null;
+ }
+ let body='';
  if(reportTab==='benchmark'){
   const rows=(b.dailyRows.length?b.dailyRows:b.series).slice().reverse();
-  body=benchmarkStrip(b)+(b.reportPrice?'<h3 class="mini-heading">每日追蹤</h3>'+lineChart(b.series,[{key:'equivalent',label:'操作等值股數',color:'#2f6f5e'},{key:'passive',label:'不操作基準',color:'#4a6fa5'}])
-  +'<h3 class="mini-heading">計算規則</h3>'+defs([['報告日基準價',fmt(b.reportPrice)],['價格來源',esc(b.reportPriceSource)],['入金換算','次一交易日收盤價 × '+b.fractionalShareRatio],['現金也換股',fmt(Math.round(b.cashEquivalentShares*100)/100)+' 股']])
-  +'<h3 class="mini-heading">主要績效列表</h3><div>'+rows.map((x,i)=>(i===10?'<details class="details"><summary>更早的 '+(rows.length-10)+' 天</summary>':'')+'<div class="lot"><span><b>'+esc(slash(x.fullDate||x.date))+'</b><small>0050 '+(x.price?fmt(x.price):'—')+' · 剩餘 '+fmt(Math.round(x.actualShares||0))+' 股 · 現金 '+fmt(Math.round(x.cash||0))+'</small></span><span class="trade-end"><b>'+fmt(Math.round((x.equivalent||0)*100)/100)+'</b><small class="'+tone(x.excess)+'">'+signed(Math.round((x.excess||0)*100)/100)+' 股</small></span></div>').join('')+(rows.length>10?'</details>':'')+'</div>':'');
+  body=renderLiveBar(liveB)+benchmarkStrip(liveB)+renderBenchmarkSimulator(liveB)
+  +(liveB.reportPrice?'<h3 class="mini-heading">每日追蹤</h3>'+lineChart(b.series,[{key:'equivalent',label:'操作等值股數',color:'#2f6f5e'},{key:'passive',label:'不操作基準',color:'#4a6fa5'}])
+  +'<h3 class="mini-heading">計算規則</h3>'+defs([
+   [liveB.isLiveComparison?'即時比對價':'報告日基準價',fmt2(liveB.reportPrice)],
+   ['價格來源',esc(liveB.isLiveComparison?quoteSourceLabel(liveB.reportPriceSource)+'（即時試算）':liveB.reportPriceSource)],
+   ['不操作平均成本',liveB.passiveAverageCost!=null?fmt2(liveB.passiveAverageCost):'—'],
+   ['我操作平均成本',liveB.activeAverageCost!=null?fmt2(liveB.activeAverageCost):'—'],
+   ['入金換算','次一交易日收盤價 × '+b.fractionalShareRatio],
+   ['現金也換股',fmt(Math.round(liveB.cashEquivalentShares*100)/100)+' 股'],
+   ['其他庫存等值',fmt(Math.round(liveB.otherEquivalentShares*100)/100)+' 股']
+  ])
+  +'<h3 class="mini-heading">主要績效列表</h3><div>'
+  +(liveB.isLiveComparison?'<div class="lot" style="border-color:var(--accent)"><span><b>即時試算（'+esc(quoteSourceLabel(liveB.reportPriceSource))+'）</b><small>0050 '+fmt2(liveB.reportPrice)+' · 剩餘 '+fmt(Math.round(liveB.actualShares||0))+' 股 · 現金 '+fmt(Math.round(liveB.cash||0))+'</small></span><span class="trade-end"><b>'+fmt(Math.round((liveB.operationEquivalentShares||0)*100)/100)+'</b><small class="'+tone(liveB.excessShares)+'">'+signed(Math.round((liveB.excessShares||0)*100)/100)+' 股</small></span></div>':'')
+  +rows.map((x,i)=>(i===10?'<details class="details"><summary>更早的 '+(rows.length-10)+' 天</summary>':'')+'<div class="lot"><span><b>'+esc(slash(x.fullDate||x.date))+'</b><small>0050 '+(x.price?fmt(x.price):'—')+' · 剩餘 '+fmt(Math.round(x.actualShares||0))+' 股 · 現金 '+fmt(Math.round(x.cash||0))+'</small></span><span class="trade-end"><b>'+fmt(Math.round((x.equivalent||0)*100)/100)+'</b><small class="'+tone(x.excess)+'">'+signed(Math.round((x.excess||0)*100)/100)+' 股</small></span></div>').join('')+(rows.length>10?'</details>':'')+'</div>':'');
  }else if(reportTab==='pnl'){
   body=strip(['本月淨利',signed(Math.round(m.monthSummary.net)),tone(m.monthSummary.net)],['今年淨利',signed(Math.round(m.yearSummary.net)),tone(m.yearSummary.net)])+defs([['報告日淨利',signed(Math.round(m.daySummary.net))],['本年費稅',money(m.yearSummary.costs)]])
   +'<h3 class="mini-heading">本月每日已實現損益</h3>'+bars(m.monthDailyRows)+'<h3 class="mini-heading">年度月別淨利</h3>'+bars(m.yearMonthlyRows)
@@ -399,7 +633,8 @@ function reportsPage(){
   body=strip(['勝率',pctv(q.winRate)],['賺賠比',q.payoffRatio?q.payoffRatio.toFixed(2):'—'])+defs([['Profit Factor',q.profitFactor?q.profitFactor.toFixed(2):'—'],['平均持有天數',q.avgHoldingDays?q.avgHoldingDays.toFixed(1)+' 天':'—'],['平均獲利',money(q.avgWin)],['平均虧損',money(q.avgLoss)],['最大單筆獲利',money(q.bestTrade)],['最大單筆虧損',money(q.worstTrade)],['費用侵蝕率',pctv(q.costDragRate)]])
   +'<h3 class="mini-heading">已配對交易</h3>'+(list.length?'<div>'+list.slice(0,60).map(x=>'<div class="lot"><span><b>'+esc(short(x.buyDate))+' → '+esc(short(x.sellDate))+'</b><small>'+fmt(x.matchedShares)+' 股 · '+fmt(x.buyPrice)+' / '+fmt(x.sellPrice)+'</small></span><span class="trade-end"><b class="'+tone(x.netProfit)+'">'+signed(Math.round(x.netProfit))+'</b></span></div>').join('')+'</div>'+(list.length>60?'<p class="hint">只列最近 60 筆；完整清單請匯出 PDF。</p>':''):'<div class="empty">目前沒有已配對交易</div>');
  }else{
-  body=benchmarkStrip(b)+defs([['總資產估值',money(c.totalAssets)],['本月已實現','<span class="'+tone(m.monthSummary.net)+'">'+signed(Math.round(m.monthSummary.net))+'</span>'],['今年已實現淨利','<span class="'+tone(m.yearSummary.net)+'">'+signed(Math.round(m.yearSummary.net))+'</span>'],['勝率',pctv(q.winRate)],['現金閒置率',pctv(c.cashRatio)],['Profit Factor',q.profitFactor?q.profitFactor.toFixed(2):'—'],['最大持股集中度',pctv(inv.maxConcentration)],['費用侵蝕率',pctv(q.costDragRate)]])
+  const liveOverviewHint='<div class="quote-bar" style="margin:0 0 10px"><span>'+(liveQuotesMeta.status==='loading'?'正在抓即時 0050 報價…':liveB.isLiveComparison?'即時比對 · '+esc(liveB.symbol||'0050')+' '+fmt2(liveB.reportPrice)+'（'+esc(quoteSourceLabel(liveB.reportPriceSource))+' · 試算不寫入）':'帳本基準價 · '+esc(liveB.symbol||'0050')+' '+(liveB.reportPrice?fmt2(liveB.reportPrice):'—'))+'</span><button type="button" class="link" data-live-benchmark-refresh'+(liveQuotesMeta.status==='loading'?' disabled':'')+'>'+icon('refresh')+'即時比對</button></div>';
+  body=liveOverviewHint+benchmarkStrip(liveB)+defs([['總資產估值',money(c.totalAssets)],['本月已實現','<span class="'+tone(m.monthSummary.net)+'">'+signed(Math.round(m.monthSummary.net))+'</span>'],['今年已實現淨利','<span class="'+tone(m.yearSummary.net)+'">'+signed(Math.round(m.yearSummary.net))+'</span>'],['勝率',pctv(q.winRate)],['現金閒置率',pctv(c.cashRatio)],['Profit Factor',q.profitFactor?q.profitFactor.toFixed(2):'—'],['最大持股集中度',pctv(inv.maxConcentration)],['費用侵蝕率',pctv(q.costDragRate)]])
   +'<h3 class="mini-heading">提醒</h3>'+insights.map(i=>'<div class="'+(i.level==='info'?'notice':'alert')+'" style="margin-bottom:8px"><strong>'+esc(i.title)+'</strong><br>'+esc(i.text)+'</div>').join('')
   +'<h3 class="mini-heading">資產曲線</h3>'+lineChart(m.assetSeries,[{key:'assets',label:'帳面資產',color:'#2f6f5e'},{key:'cash',label:'現金',color:'#4a6fa5'}]);
  }
@@ -579,8 +814,8 @@ async function click(b){
  if(b.hasAttribute('data-native-reset')){b.disabled=true;try{await client.nativeAuth.requestPasswordReset();toast('已要求 Firebase 寄送密碼重設信，請自行到信箱完成');}finally{if(b.isConnected)b.disabled=false;}return;}
  if(b.dataset.page)return go(b.dataset.page);
  if(b.id==='account-switch'||b.hasAttribute('data-scope')||b.hasAttribute('data-accounts')||b.hasAttribute('data-portfolios'))return scopeSheet();
- if(b.dataset.account){setState(client.select(state.portfolioId,b.dataset.account));closeSheet(false);return render();}
- if(b.dataset.portfolio){setState(client.select(b.dataset.portfolio));closeSheet(false);inventoryTab='held';return render();}
+ if(b.dataset.account){setState(client.select(state.portfolioId,b.dataset.account));resetLiveBenchmarkState(true);closeSheet(false);return render();}
+ if(b.dataset.portfolio){setState(client.select(b.dataset.portfolio));resetLiveBenchmarkState(false);closeSheet(false);inventoryTab='held';return render();}
  if(b.dataset.trade)return tradeDetail(b.dataset.trade);
  if(b.dataset.new)return form(b.dataset.new,b.dataset.code||'','',{borrow:b.dataset.borrow||''});
  if(b.dataset.formType)return form(b.dataset.formType,'','',{...formSnapshot($('#trade-form')),fee:'',tax:''});
@@ -598,6 +833,11 @@ async function click(b){
  if(b.dataset.acceptRecon){b.disabled=true;try{setState(await client.commit({kind:'acceptReconciliation',key:b.dataset.acceptRecon}));closeSheet(false);render();toast('已儲存對帳接受紀錄');}finally{if(b.isConnected)b.disabled=false;}return;}
  if(b.hasAttribute('data-report'))return report();
  if(b.dataset.reportTab){reportTab=b.dataset.reportTab;return render();}
+ if(b.hasAttribute('data-live-benchmark-refresh')){const r=client.report(state.account);if(!r.empty)fetchReportLiveQuotes(r.model.benchmark,{force:true,scopeKey:reportScopeKey(r.model.benchmark)});return;}
+ if(b.hasAttribute('data-live-benchmark-save'))return saveReportLiveQuotes(b);
+ if(b.dataset.simPct!==undefined){simChangePct=Number(b.dataset.simPct)||0;return updateBenchmarkSim();}
+ if(b.hasAttribute('data-sim-reset')){simChangePct=0;return updateBenchmarkSim();}
+ if(b.dataset.simMode){simMode=b.dataset.simMode==='equity_linked'?'equity_linked':'conservative';return updateBenchmarkSim();}
  if(b.hasAttribute('data-backfill'))return backfillBenchmarks(b);
  if(b.hasAttribute('data-export-pdf'))return exportPdf();
  if(b.hasAttribute('data-export-xls'))return exportXls();
@@ -617,7 +857,7 @@ async function click(b){
  if(b.hasAttribute('data-reload'))return reload();
  if(b.hasAttribute('data-backup'))return sheet('連線與儲存狀態','<dl class="definition"><div><dt>Google 帳號</dt><dd>'+esc(state.user.email)+'</dd></div><div><dt>雲端帳本</dt><dd>'+esc(client.namespace)+'</dd></div><div><dt>上次載入／儲存</dt><dd>'+esc(stamp(state.updatedAt))+'</dd></div><div><dt>資料寫入</dt><dd>A、B 共用正式資料</dd></div></dl><button class="primary wide" data-reload>重新載入最新資料</button>');
  if(b.hasAttribute('data-original'))return sheet('原本的完整功能','<p class="notice">A 版的功能都已經可以在 B 版使用。切換完成前 A 版仍可開啟；請不要同時在 A、B 修改。</p><a class="primary wide" style="display:block;text-align:center;text-decoration:none" href="https://jackstock-ed2d2.web.app" target="_blank" rel="noopener">開啟 A 版</a>');
- if(b.hasAttribute('data-logout')){await client.idle();return client.signOut();}
+ if(b.hasAttribute('data-logout')){resetLiveBenchmarkState(false);await client.idle();return client.signOut();}
  if(b.dataset.edit){const t=state.trades.find(x=>x.id===b.dataset.edit);return t.cash?cashForm(t.type,t.id):form(t.type,t.code,t.id);}
  if(b.dataset.newCash)return cashForm(b.dataset.newCash);
  if(b.dataset.cashType)return cashForm(b.dataset.cashType,'',cashSnapshot($('#cash-form')));
@@ -670,7 +910,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b){
 function renderTradeResults(){const box=$('#trade-results');if(box)box.innerHTML=tradeResults();else render();}
 document.addEventListener('compositionstart',e=>{if(e.target.id==='trade-search')composing=true;});
 document.addEventListener('compositionend',e=>{if(e.target.id==='trade-search'){composing=false;query=e.target.value;renderTradeResults();}});
-document.addEventListener('input',e=>{if(e.target.id==='trade-search'){if(composing||e.isComposing)return;query=e.target.value;return renderTradeResults();}if(e.target.closest('#calibrate-form'))return updateCalibratePreview();if(e.target.closest('#exchange-form'))return updateExchangePreview();if(e.target.closest('#trade-form')){if(e.target.id==='f-qty')e.target.form.dataset.qtyTouched='1';if(e.target.id==='f-price')e.target.form.dataset.priceTouched='1';if(e.target.name==='source')e.target.form.dataset.lotsTouched='1';}if(e.target.closest('#trade-form'))updateEstimate(['f-date','f-account'].includes(e.target.id));});
+document.addEventListener('input',e=>{if(e.target.id==='sim-range'){simChangePct=Number(e.target.value)||0;return updateBenchmarkSim();}if(e.target.id==='trade-search'){if(composing||e.isComposing)return;query=e.target.value;return renderTradeResults();}if(e.target.closest('#calibrate-form'))return updateCalibratePreview();if(e.target.closest('#exchange-form'))return updateExchangePreview();if(e.target.closest('#trade-form')){if(e.target.id==='f-qty')e.target.form.dataset.qtyTouched='1';if(e.target.id==='f-price')e.target.form.dataset.priceTouched='1';if(e.target.name==='source')e.target.form.dataset.lotsTouched='1';}if(e.target.closest('#trade-form'))updateEstimate(['f-date','f-account'].includes(e.target.id));});
 document.addEventListener('change',e=>{if(e.target.id==='c-account')updateCashHint();if(e.target.id==='k-account')updateCalibratePreview();if(e.target.id==='restore-ok'){const r=$('[data-confirm-restore]');if(r)r.disabled=!e.target.checked;return;}if(e.target.id==='restore-file'&&e.target.files[0])return chooseRestore(e.target.files[0]).catch(error=>toast('無法還原：'+errorText(error)));if(e.target.id==='fe-broker')return feesSheet(e.target.value);
  const x=e.target.closest('#exchange-form');if(x){if(e.target.id==='x-source')return exchangeSheet(x.dataset.code,exchangeFields(x));return updateExchangePreview();}
  if(e.target.id==='dt-date')return dayTradeSheet(e.target.value);
@@ -705,7 +945,7 @@ function showCached(on){if(!on)cachedUid='';const badge=$('#sync-status');badge.
 cachedLedgerView().then(c=>{if(!c||state||(authEpoch&&(!loading||identity?.uid!==c.uid)))return;cachedUid=c.uid;setState(c.model);page='home';showCached(true);render();}).catch(()=>{});
 createLedgerClient(window.stockLedgerFirebaseConfig,{onSyncChange:syncChanged,onAuthChange:async(user,api,error)=>{
 const ticket=++authEpoch,keep=!!user&&!error&&!!state&&cachedUid===user.uid;client=api;identity=user;$('#sync-error').hidden=true;
-if(!keep){state=null;cachedUid='';}showCached(keep);loading=!!user;authError=error?errorText(error):'';if(!keep)closeSheet(false);render();
+if(!keep){state=null;cachedUid='';resetLiveBenchmarkState(false);}showCached(keep);loading=!!user;authError=error?errorText(error):'';if(!keep)closeSheet(false);render();
 noLedger=false;lastNamespace='';if(user&&!error){try{const next=await api.reload();if(ticket===authEpoch){setState(next);if(!keep)page='home';authError='';}}catch(e){if(ticket===authEpoch){state=null;authError=errorText(e);noLedger=missingLedger(e);}}finally{if(ticket===authEpoch){showCached(false);loading=false;render();}}}else{loading=false;render();}
 }}).then(api=>{client=api;loading=false;if(!state)render();}).catch(error=>{authError=errorText(error);loading=false;render();});
 
