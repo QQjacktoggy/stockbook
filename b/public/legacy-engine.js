@@ -2327,14 +2327,15 @@ function build0050BenchmarkModel(portfolioId, brokerAccountId, transactions, inv
       note: isDeposit ? "次一交易日收盤價 × 0.98 換算" : "出金日賣出等值"
     });
   }
-  const dailyRows = build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, rows, reportDate, reportPrice, security?.id);
+  const dailyRows = build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, rows, reportDate, reportPrice, security?.id, reportPriceInfo.source);
   const current = dailyRows[dailyRows.length - 1] || {
     actualShares: 0,
     cash: 0,
     cashEquivalentShares: 0,
     otherInventoryValue: 0,
     otherEquivalentShares: 0,
-    equivalent: 0
+    equivalent: 0,
+    positions: []
   };
   const actualShares = current.actualShares;
   const otherInventoryValue = current.otherInventoryValue;
@@ -2348,15 +2349,22 @@ function build0050BenchmarkModel(portfolioId, brokerAccountId, transactions, inv
   const excessRate = passiveShares ? excessShares / passiveShares : 0;
   const benchmarkRatio = passiveShares ? operationEquivalentShares / passiveShares : null;
   const excessValue = excessShares * reportPrice;
-  const equivalentAverageCost = operationEquivalentShares ? (cumulativeDeposit - cumulativeWithdraw) / operationEquivalentShares : 0;
+  const netContribution = cumulativeDeposit - cumulativeWithdraw;
+  const passiveAverageCost = passiveShares > 0 && netContribution > 0 ? netContribution / passiveShares : null;
+  const activeAverageCost = operationEquivalentShares > 0 && netContribution > 0 ? netContribution / operationEquivalentShares : null;
+  const averageCostDiff = activeAverageCost !== null && passiveAverageCost !== null ? activeAverageCost - passiveAverageCost : null;
+  const averageCostDiffRate = averageCostDiff !== null && passiveAverageCost > 0 ? averageCostDiff / passiveAverageCost : null;
+  const equivalentAverageCost = operationEquivalentShares ? netContribution / operationEquivalentShares : 0;
   return {
     securityId: security?.id || "",
     symbol: security?.symbol || "0050",
     name: security?.name || "元大台灣50",
+    reportDate,
     reportPrice,
     reportPriceSource: reportPriceInfo.source,
     cumulativeDeposit,
     cumulativeWithdraw,
+    netContribution,
     passiveShares,
     actualShares,
     cash,
@@ -2370,6 +2378,11 @@ function build0050BenchmarkModel(portfolioId, brokerAccountId, transactions, inv
     benchmarkRatio,
     excessValue,
     equivalentAverageCost,
+    passiveAverageCost,
+    activeAverageCost,
+    averageCostDiff,
+    averageCostDiffRate,
+    positions: current.positions || [],
     fractionalShareRatio,
     rows,
     series: dailyRows,
@@ -2440,7 +2453,7 @@ function inventoryLotReportLiquidationValue(lot, fallbackPrice) {
   return Math.max(0, gross - feeAmount - taxAmount);
 }
 
-function build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, benchmarkRows, reportDate, reportPrice, securityId) {
+function build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, benchmarkRows, reportDate, reportPrice, securityId, reportPriceSource = "") {
   const accountScoped = brokerAccountId && brokerAccountId !== "ALL";
   const cashDates = state.cashLedger
     .filter((row) => row.portfolioId === portfolioId && (!accountScoped || row.brokerAccountId === brokerAccountId))
@@ -2451,11 +2464,13 @@ function build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, be
   const dates = Array.from(new Set([...transactions.map((tx) => tx.tradeDate), ...cashDates, ...quoteDates, reportDate].filter((date) => date && date <= reportDate))).sort();
   let lastKnownPrice = 0;
   return dates.map((date) => {
-    const asOfPrice = toNumber(benchmarkPriceForDate(portfolioId, securityId, date, transactions, { asOfOnly: true }).price);
+    const asOfInfo = benchmarkPriceForDate(portfolioId, securityId, date, transactions, { asOfOnly: true });
+    const asOfPrice = toNumber(asOfInfo.price);
     const price = asOfPrice || lastKnownPrice || (date === reportDate ? reportPrice : 0);
+    const priceSource = asOfPrice ? asOfInfo.source : (lastKnownPrice ? "前日基準價" : (date === reportDate ? reportPriceSource : ""));
     if (price) lastKnownPrice = price;
     const passive = benchmarkRows.filter((row) => row.date <= date).reduce((total, row) => total + toNumber(row.shares), 0);
-    const snapshot = benchmarkOperationSnapshot(portfolioId, brokerAccountId, transactions, securityId, date, price);
+    const snapshot = benchmarkOperationSnapshot(portfolioId, brokerAccountId, transactions, securityId, date, price, priceSource);
     const equivalent = snapshot.actualShares + snapshot.cashEquivalentShares + snapshot.otherEquivalentShares;
     const excess = equivalent - passive;
     return {
@@ -2467,6 +2482,7 @@ function build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, be
       cashEquivalentShares: snapshot.cashEquivalentShares,
       otherInventoryValue: snapshot.otherInventoryValue,
       otherEquivalentShares: snapshot.otherEquivalentShares,
+      positions: snapshot.positions,
       passive,
       equivalent,
       excess,
@@ -2475,7 +2491,7 @@ function build0050BenchmarkSeries(portfolioId, brokerAccountId, transactions, be
   });
 }
 
-function benchmarkOperationSnapshot(portfolioId, brokerAccountId, transactions, benchmarkSecurityId, date, benchmarkPrice) {
+function benchmarkOperationSnapshot(portfolioId, brokerAccountId, transactions, benchmarkSecurityId, date, benchmarkPrice, benchmarkPriceSource = "") {
   const accountScoped = brokerAccountId && brokerAccountId !== "ALL";
   const sharesBySecurity = new Map();
   for (const tx of transactions.filter((item) => item.tradeDate <= date && ["BUY", "SELL"].includes(item.transactionType))) {
@@ -2487,15 +2503,44 @@ function benchmarkOperationSnapshot(portfolioId, brokerAccountId, transactions, 
     (row) => row.amount
   );
   const actualShares = toNumber(sharesBySecurity.get(benchmarkSecurityId));
+  const positions = [];
+  if (actualShares) {
+    const benchSec = securityById(benchmarkSecurityId);
+    positions.push({
+      securityId: benchmarkSecurityId,
+      symbol: benchSec?.symbol || benchmarkSecurityId,
+      name: benchSec?.name || benchSec?.symbol || benchmarkSecurityId,
+      assetType: benchSec?.assetType || "",
+      shares: actualShares,
+      price: benchmarkPrice,
+      priceSource: benchmarkPriceSource,
+      value: actualShares * benchmarkPrice,
+      isBenchmark: true
+    });
+  }
   let otherInventoryValue = 0;
   for (const [securityId, shares] of sharesBySecurity.entries()) {
     if (securityId === benchmarkSecurityId || !shares) continue;
-    const price = toNumber(benchmarkPriceForDate(portfolioId, securityId, date, transactions, { asOfOnly: true }).price);
-    otherInventoryValue += shares * price;
+    const priceInfo = benchmarkPriceForDate(portfolioId, securityId, date, transactions, { asOfOnly: true });
+    const price = toNumber(priceInfo.price);
+    const value = shares * price;
+    otherInventoryValue += value;
+    const sec = securityById(securityId);
+    positions.push({
+      securityId,
+      symbol: sec?.symbol || securityId,
+      name: sec?.name || sec?.symbol || securityId,
+      assetType: sec?.assetType || "",
+      shares,
+      price,
+      priceSource: priceInfo.source || "",
+      value,
+      isBenchmark: false
+    });
   }
   const cashEquivalentShares = benchmarkPrice ? cash / benchmarkPrice : 0;
   const otherEquivalentShares = benchmarkPrice ? otherInventoryValue / benchmarkPrice : 0;
-  return { actualShares, cash, cashEquivalentShares, otherInventoryValue, otherEquivalentShares };
+  return { actualShares, cash, cashEquivalentShares, otherInventoryValue, otherEquivalentShares, positions };
 }
 
 function reportAssetSeries(portfolioId, transactions, brokerAccountId = "ALL") {
@@ -2752,7 +2797,7 @@ function pdfBenchmarkOverview(benchmark) {
       ${pdfBenchmarkMetric("操作後等效", `${fmtNum(benchmark.operationEquivalentShares, 2)} 股`, `實際 ${fmtNum(benchmark.actualShares)} 股 + 現金折算`)}
       ${pdfBenchmarkMetric("等值／0050 基準比", benchmark.benchmarkRatio === null ? "-" : `${fmtNum(benchmark.benchmarkRatio, 2)}×`, "1.00× 代表與直接買進相同")}
       ${pdfBenchmarkMetric("策略超額", pdfSignedShares(benchmark.excessShares), `${stripTags(pdfSignedPercent(benchmark.excessRate))} / ${stripTags(pdfSignedMoney(benchmark.excessValue))}`)}
-      ${pdfBenchmarkMetric("等效平均成本", fmtMoney(benchmark.equivalentAverageCost), `報告日基準價 ${fmtPrice(benchmark.reportPrice)}`)}
+      ${pdfBenchmarkMetric("我操作平均成本", benchmark.activeAverageCost !== null && benchmark.activeAverageCost !== undefined ? fmtPrice(benchmark.activeAverageCost) : "-", `不操作 ${benchmark.passiveAverageCost !== null && benchmark.passiveAverageCost !== undefined ? fmtPrice(benchmark.passiveAverageCost) : "-"} · 基準價 ${fmtPrice(benchmark.reportPrice)}`)}
     </div>
     <div class="benchmark-verdict ${benchmark.excessShares >= 0 ? "positive-bg" : "negative-bg"}">
       截至 ${escapeHtml(benchmark.reportPriceSource)}，目前操作後約${benchmark.excessShares >= 0 ? "多出" : "少掉"} ${fmtNum(Math.abs(benchmark.excessShares), 2)} 股 0050，等效金額 ${fmtMoney(Math.abs(benchmark.excessValue))}。
@@ -2777,6 +2822,9 @@ function pdfBenchmarkDetailSection(benchmark) {
         ${pdfLineChart(benchmark.series, [{ key: "passive", label: "被動持有", color: "#64748b" }, { key: "equivalent", label: "操作等效", color: "#0f766e" }, { key: "excess", label: "超額股數", color: "#2563eb" }], "shares")}
       </div>
       <div class="summary-list benchmark-summary">
+        ${pdfSummaryLine("不操作平均成本", benchmark.passiveAverageCost !== null && benchmark.passiveAverageCost !== undefined ? fmtPrice(benchmark.passiveAverageCost) : "-")}
+        ${pdfSummaryLine("我操作平均成本", benchmark.activeAverageCost !== null && benchmark.activeAverageCost !== undefined ? fmtPrice(benchmark.activeAverageCost) : "-")}
+        ${benchmark.averageCostDiff !== null && benchmark.averageCostDiff !== undefined ? pdfSummaryLine("平均成本差異", Math.abs(benchmark.averageCostDiff) < 0.005 ? "相同" : `${benchmark.averageCostDiff < 0 ? "低" : "高"} ${fmtPrice(Math.abs(benchmark.averageCostDiff))} 元`) : ""}
         ${pdfSummaryLine("目前實際持有", `${fmtNum(benchmark.actualShares)} 股`)}
         ${pdfSummaryLine("現金餘額", fmtMoney(benchmark.cash))}
         ${pdfSummaryLine("現金等效股數", `${fmtNum(benchmark.cashEquivalentShares, 2)} 股`)}

@@ -7,6 +7,7 @@ import {projectLedger,buildOperation,sellOptions,borrowOptions,dayTradeOptions,d
 import {mobileBackupEnvelope,mobileParseBackup,mobileExecutionChecksum} from '../public/legacy-engine.js';
 import {parseFolderId,latestByAccount,listCsvFiles,downloadCsv,decodeCsv,DRIVE_SCOPE} from '../public/drive-import.js';
 import {fetchQuote,benchmarkFor,yahooSymbolFor} from '../public/quotes.js';
+import {applyLiveBenchmarkQuotes,benchmarkQuoteTargetIds,simulate0050Scenario} from '../public/benchmark-sim.js';
 import {createLedgerClient,namespaceFor,compressLedger,decodeLedger,cachedLedgerView,SDK_FILES} from '../public/cloud-client.js';
 const original=JSON.parse(readFileSync(new URL('./fixture.json',import.meta.url)));
 const who={uid:'fake-uid',email:'review@example.test',emailVerified:true,displayName:'測試'};
@@ -1003,3 +1004,131 @@ test('Offline: the change stays on screen and is sent when the connection comes 
  online=true;p.win.dispatchEvent(new Event('online'));await p.c.idle();
  assert.equal(p.c.waiting,false);assert.equal(p.events.some(e=>e.error),false);assert.equal(await savedTrades(docs),fixture().appTransactions.length+1);
 }));
+test('0050 benchmark computes passive vs active average costs, handles non-positive net contribution, and includes them in PDF',()=>{
+ const raw=fixture(),before=JSON.stringify(raw),r=reportView(raw,who,pid);
+ const b=r.model.benchmark,net=b.cumulativeDeposit-b.cumulativeWithdraw;
+ assert.equal(b.netContribution,net);
+ assert.ok(net>0&&b.passiveShares>0&&b.operationEquivalentShares>0);
+ assert.ok(Math.abs(b.passiveAverageCost-net/b.passiveShares)<1e-9);
+ assert.ok(Math.abs(b.activeAverageCost-net/b.operationEquivalentShares)<1e-9);
+ assert.ok(Math.abs(b.averageCostDiff-(b.activeAverageCost-b.passiveAverageCost))<1e-9);
+ const pdf=reportPdf(raw,who,pid);
+ assert.match(pdf.html,/不操作平均成本/);assert.match(pdf.html,/我操作平均成本/);
+ assert.equal(JSON.stringify(raw),before);
+ // Heavy withdrawal after a profitable trade makes netContribution <= 0 while cash stays >= 0: average costs must return null.
+ let ledger=starterLedger(who,{portfolioName:'出金負淨投入'});
+ const tPid=ledger.portfolios[0].id,acct=ledger.brokerAccounts[0].id,day=taipeiToday();
+ ledger=buildOperation(ledger,who,tPid,{kind:'upsertCash',fields:{cashType:'deposit',account:acct,date:day,amount:'50000'},benchmark:{benchmarkSecurityId:'sec-0050',benchmarkSymbol:'0050',benchmarkPrice:100,benchmarkPriceSource:'TEST',benchmarkPriceDate:day}});
+ ledger=buildOperation(ledger,who,tPid,{kind:'upsertCash',fields:{cashType:'dividend',account:acct,date:day,amount:'20000'}});
+ ledger=buildOperation(ledger,who,tPid,{kind:'upsertCash',fields:{cashType:'withdraw',account:acct,date:day,amount:'60000'},benchmark:{benchmarkSecurityId:'sec-0050',benchmarkSymbol:'0050',benchmarkPrice:100,benchmarkPriceSource:'TEST',benchmarkPriceDate:day}});
+ const rw=reportView(ledger,who,tPid);
+ assert.ok(rw.model.benchmark.netContribution<0);
+ assert.equal(rw.model.benchmark.passiveAverageCost,null);
+ assert.equal(rw.model.benchmark.activeAverageCost,null);
+ assert.equal(rw.model.benchmark.averageCostDiff,null);
+});
+test('Live benchmark overlay overrides same-day trade prices without touching dailyRows or mutating ledger, and includes 0050 when sold out',()=>{
+ const todayStr=taipeiToday();
+ let raw=starterLedger(who,{portfolioName:'即時比對測試'});
+ const testPid=raw.portfolios[0].id,acct=raw.brokerAccounts[0].id;
+ raw=buildOperation(raw,who,testPid,{kind:'createSecurity',fields:{symbol:'00631L',name:'元大台灣50正2',market:'TW',assetType:'ETF'}});
+ raw=buildOperation(raw,who,testPid,{kind:'createSecurity',fields:{symbol:'00679B',name:'元大美債20年',market:'TW',assetType:'BOND'}});
+ raw=buildOperation(raw,who,testPid,{kind:'createSecurity',fields:{symbol:'2330',name:'台積電',market:'TW',assetType:'STOCK'}});
+ const secId=(sym)=>raw.securities.find((s)=>s.symbol===sym).id;
+ const idL2=secId('00631L'),idBond=secId('00679B'),id2330=secId('2330');
+ raw=buildOperation(raw,who,testPid,{kind:'upsertCash',fields:{cashType:'deposit',account:acct,date:todayStr,amount:'100000'},benchmark:{benchmarkSecurityId:'sec-0050',benchmarkSymbol:'0050',benchmarkPrice:100,benchmarkPriceSource:'TEST_OPEN',benchmarkPriceDate:todayStr}});
+ raw=buildOperation(raw,who,testPid,{kind:'upsertTransaction',fields:{type:'buy',account:acct,code:'sec-0050',date:todayStr,qty:200,price:100,fee:0,tax:0}});
+ raw=buildOperation(raw,who,testPid,{kind:'upsertTransaction',fields:{type:'sell',account:acct,code:'sec-0050',date:todayStr,qty:200,price:100,fee:0,tax:0}});
+ raw=buildOperation(raw,who,testPid,{kind:'upsertTransaction',fields:{type:'buy',account:acct,code:idL2,date:todayStr,qty:500,price:40,fee:0,tax:0}});
+ raw=buildOperation(raw,who,testPid,{kind:'upsertTransaction',fields:{type:'buy',account:acct,code:idBond,date:todayStr,qty:400,price:25,fee:0,tax:0}});
+ raw=buildOperation(raw,who,testPid,{kind:'upsertTransaction',fields:{type:'buy',account:acct,code:id2330,date:todayStr,qty:10,price:1000,fee:0,tax:0}});
+ const before=JSON.stringify(raw);
+ const model=projectLedger(raw,who,testPid),baseBench=reportView(raw,who,testPid).model.benchmark;
+ assert.equal(baseBench.actualShares,0,'0050 was completely sold');
+ const targets=benchmarkQuoteTargetIds(baseBench,model.stocks);
+ assert.deepEqual(new Set(targets),new Set(['sec-0050',idL2,idBond,id2330]),'always includes 0050 even when actualShares === 0');
+ // Parity invariant with empty live quotes and empty fallback
+ const unchanged=applyLiveBenchmarkQuotes(baseBench,{},{});
+ assert.equal(unchanged.isLiveComparison,false);
+ assert.equal(unchanged.reportPrice,baseBench.reportPrice);
+ assert.equal(unchanged.operationEquivalentShares,baseBench.operationEquivalentShares);
+ assert.equal(unchanged.excessShares,baseBench.excessShares);
+ assert.equal(unchanged.excessValue,baseBench.excessValue);
+ assert.equal(unchanged.activeAverageCost,baseBench.activeAverageCost);
+ // Intraday live quote on 0050 (115 vs same-day trade 100) + 00631L (50 vs 40)
+ const dailyBefore=JSON.stringify(baseBench.dailyRows);
+ const live=applyLiveBenchmarkQuotes(baseBench,{
+  'sec-0050':{price:115,source:'YAHOO_FINANCE',quoteTime:'2026-12-16T04:00:00Z'},
+  [idL2]:{price:50,source:'TWSE_SNAPSHOT',quoteTime:'2026-12-16T04:05:00Z'}
+ });
+ assert.equal(live.isLiveComparison,true);
+ assert.equal(live.reportPrice,115);
+ assert.equal(live.liveQuoteCount,2);
+ assert.equal(live.totalQuoteTargets,4);
+ assert.equal(live.liveQuoteTime,'2026-12-16T04:05:00Z');
+ assert.equal(live.cash,60000);
+ assert.equal(live.otherInventoryValue,500*50+400*25+10*1000); // 45000
+ assert.ok(Math.abs(live.cashEquivalentShares-60000/115)<1e-9);
+ assert.ok(Math.abs(live.operationEquivalentShares-(60000+45000)/115)<1e-9);
+ assert.ok(Math.abs(live.activeAverageCost-100000/live.operationEquivalentShares)<1e-9);
+ assert.equal(JSON.stringify(live.dailyRows),dailyBefore,'historical dailyRows must remain untouched');
+ assert.equal(JSON.stringify(raw),before,'raw ledger must never be mutated');
+ // Fallback quotes: same-day/newer saved quote overrides trade price; stale quote before reportDate does not
+ const sameDayFb=applyLiveBenchmarkQuotes(baseBench,{},{fallbackQuotesById:{'sec-0050':{price:112,source:'YAHOO_FINANCE',sourceDate:todayStr}}});
+ assert.equal(sameDayFb.isLiveComparison,false);
+ assert.equal(sameDayFb.reportPrice,112);
+ const staleFb=applyLiveBenchmarkQuotes(baseBench,{},{fallbackQuotesById:{'sec-0050':{price:88,source:'YAHOO_FINANCE',sourceDate:'2020-01-01'}}});
+ assert.equal(staleFb.reportPrice,baseBench.reportPrice);
+});
+test('0050 scenario slider simulates conservative vs equity-linked modes, clamps leveraged crash at 0, and solves exact breakeven',()=>{
+ const snap={
+  securityId:'sec-0050',symbol:'0050',name:'元大台灣50',reportPrice:100,
+  cumulativeDeposit:100000,cumulativeWithdraw:0,netContribution:100000,
+  passiveShares:1000,cash:10000,
+  positions:[
+   {securityId:'sec-0050',symbol:'0050',name:'元大台灣50',assetType:'ETF',shares:200,price:100,value:20000,isBenchmark:true},
+   {securityId:'sec-00631l',symbol:'00631L',name:'元大台灣50正2',assetType:'ETF',shares:1000,price:30,value:30000,isBenchmark:false},
+   {securityId:'sec-2330',symbol:'2330',name:'台積電',assetType:'STOCK',shares:20,price:1000,value:20000,isBenchmark:false},
+   {securityId:'sec-00679b',symbol:'00679B',name:'元大美債20年',assetType:'BOND',shares:800,price:25,value:20000,isBenchmark:false}
+  ]
+ };
+ // Active at 0%: 20k (0050) + 30k (2x) + 20k (2330) + 20k (bond) + 10k (cash) = 100k; passive = 100k
+ const live=applyLiveBenchmarkQuotes({...snap,actualShares:200,passiveAverageCost:100,activeAverageCost:100,operationEquivalentShares:1000});
+ const sim0=simulate0050Scenario(live,0,'conservative');
+ assert.equal(sim0.activeValue,live.activeValue);assert.equal(sim0.passiveValue,live.passiveValue);
+ assert.equal(sim0.diffValue,0);assert.equal(sim0.diffShares,0);
+ assert.equal(sim0.activeAverageCost,100);assert.equal(sim0.passiveAverageCost,100);
+ // Conservative +20%: 0050 -> 24k, 00631L (+40%) -> 42k, 2330 fixed 20k, bond fixed 20k, cash 10k => 116k vs passive 120k
+ const consUp=simulate0050Scenario(live,20,'conservative');
+ assert.equal(consUp.simulatedPrice,120);
+ assert.equal(consUp.activeValue,116000);assert.equal(consUp.passiveValue,120000);
+ assert.equal(consUp.diffValue,-4000);
+ // Equity-linked +20%: 2330 also moves +20% -> 24k, so active = 120k vs passive 120k
+ const linkUp=simulate0050Scenario(live,20,'equity_linked');
+ assert.equal(linkUp.activeValue,120000);assert.equal(linkUp.passiveValue,120000);
+ assert.equal(linkUp.diffValue,0);
+ // Extreme crash -60%: 2x ETF (1 + 2*(-0.6) = -0.2) must floor at 0, never negative
+ const crash=simulate0050Scenario(live,-60,'conservative');
+ assert.equal(crash.simulatedPrice,40);
+ assert.equal(crash.activeValue,20000*0.4+0+20000+20000+10000); // 58000
+ assert.equal(crash.passiveValue,40000);
+ assert.equal(crash.diffValue,18000);
+ // Breakeven solver: test non-trivial case where active leads when market drops or rises
+ const skewed={
+  ...live,
+  cash:30000,
+  positions:[
+   {securityId:'sec-0050',symbol:'0050',name:'元大台灣50',assetType:'ETF',shares:200,price:100,value:20000,isBenchmark:true},
+   {securityId:'sec-00631l',symbol:'00631L',name:'元大台灣50正2',assetType:'ETF',shares:2000,price:30,value:60000,isBenchmark:false}
+  ]
+ };
+ // Active = 20k (1x) + 60k (2x) + 30k (cash) = 110k (beta exposure 140k). Passive = 100k (beta 100k).
+ // Crossover at 110k + 140k*r = 100k + 100k*r => 40k*r = -10k => r = -0.25 (-25%, price 75).
+ const skewedLive=applyLiveBenchmarkQuotes({...skewed,actualShares:200});
+ const check=simulate0050Scenario(skewedLive,0,'conservative');
+ assert.ok(check.breakeven,'breakeven exists');
+ assert.ok(Math.abs(check.breakeven.changePct-(-25))<1e-6);
+ assert.ok(Math.abs(check.breakeven.price-75)<1e-6);
+ const atBreak=simulate0050Scenario(skewedLive,check.breakeven.changePct,'conservative');
+ assert.ok(Math.abs(atBreak.diffValue)<1e-6);
+});
